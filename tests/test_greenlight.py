@@ -2111,7 +2111,7 @@ unit-py:
 
 class V220PackagingRemoteAndActionTests(unittest.TestCase):
     def test_five_way_version_and_packaging_consistency(self) -> None:
-        expected_version = "2.3.0"
+        expected_version = "2.4.0"
 
         root_manifest = json.loads(
             (REPO_ROOT / "plugin.json").read_text(encoding="utf-8")
@@ -2853,6 +2853,325 @@ jobs:
             gl_report = greenlight.format_report(greenlight.run_audit(root))
             self.assertIn("isolate:false candidates", gl_report)
             self.assertNotIn("Vitest Browser Mode detected", gl_report)
+
+
+class V240OpenAIAndOSSLessonsTests(unittest.TestCase):
+    def test_asymmetric_os_xdist_positive_and_negative_cases(self) -> None:
+        wf_yaml = """\
+name: Python Cross-OS CI
+on: [pull_request]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  linux-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest -n auto -m "not serial"
+      - run: uv run pytest -m serial
+  windows-tests:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest
+  macos-tests:
+    runs-on: macos-14
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: pytest --tb=short tests/
+  windows-explicit-zero:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest -n 0
+  linux-secondary-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest
+  windows-parallel-ok:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest -n 4 -m "not serial"
+      - run: uv run pytest -m serial
+  macos-numprocesses-ok:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest --numprocesses=auto
+  windows-single-file-ok:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest tests/test_cli_contract.py
+  windows-smoke-ok:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest -m smoke
+  windows-serial-phase-ok:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest -m serial
+  windows-not-parallel-ok:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest -m "not parallel"
+  windows-addopts-ok:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTEST_ADDOPTS: "-n auto"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest
+"""
+        no_xdist_wf = """\
+name: Serial Only Python CI
+on: [pull_request]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  linux-serial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest
+  windows-serial:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest
+"""
+        matrix_os_split_wf = """\
+name: Matrix OS Split CI
+on: [pull_request]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  test-matrix:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - name: Run Linux tests in parallel
+        if: runner.os == 'Linux'
+        run: uv run pytest -n auto
+      - name: Run Windows tests serially
+        if: runner.os == 'Windows'
+        run: uv run pytest
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "cross_os.yml").write_text(wf_yaml, encoding="utf-8")
+            (wf_dir / "no_xdist.yml").write_text(no_xdist_wf, encoding="utf-8")
+            (wf_dir / "matrix_split.yml").write_text(matrix_os_split_wf, encoding="utf-8")
+
+            data = audit_ci.audit_repo(root)
+            asym = [f for f in data["findings"] if f["rule"] == "asymmetric-os-xdist"]
+            asym_by_file_job = {(f["file"], f["job"]): f for f in asym}
+
+            expected_keys = {
+                (".github/workflows/cross_os.yml", "windows-tests"),
+                (".github/workflows/cross_os.yml", "macos-tests"),
+                (".github/workflows/cross_os.yml", "windows-explicit-zero"),
+                (".github/workflows/cross_os.yml", "linux-secondary-tests"),
+                (".github/workflows/matrix_split.yml", "test-matrix"),
+            }
+            self.assertEqual(set(asym_by_file_job.keys()), expected_keys)
+
+            self.assertEqual(
+                asym_by_file_job[(".github/workflows/cross_os.yml", "windows-tests")]["severity"],
+                "high",
+            )
+            self.assertEqual(
+                asym_by_file_job[(".github/workflows/cross_os.yml", "macos-tests")]["severity"],
+                "high",
+            )
+            self.assertEqual(
+                asym_by_file_job[(".github/workflows/cross_os.yml", "linux-secondary-tests")]["severity"],
+                "medium",
+            )
+            self.assertEqual(
+                asym_by_file_job[(".github/workflows/matrix_split.yml", "test-matrix")]["severity"],
+                "high",
+            )
+            win_fix = asym_by_file_job[(".github/workflows/cross_os.yml", "windows-tests")]["fix"]
+            self.assertIn('-m "not serial"', win_fix)
+            self.assertIn("-m serial", win_fix)
+            self.assertIn("parallel_ids", win_fix)
+
+    def test_serial_coverage_pytest_positive_and_negative_cases(self) -> None:
+        wf_yaml = """\
+name: Python Coverage CI
+on: [pull_request]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  unit-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest -n auto -m "not serial"
+      - run: uv run pytest -m serial
+  coverage-pytest-cov:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest --cov=src --cov-report=xml
+  coverage-run-module:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run coverage run -m pytest
+  coverage-n0-disabled:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest --cov=src -n 0
+  matrix-mixed-cov:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - if: matrix.python != '3.14'
+        run: uv run pytest -n auto
+      - if: matrix.python == '3.14'
+        run: uv run coverage run -m pytest
+  coverage-parallel-xdist-ok:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest -n auto --cov=src -m "not serial"
+      - run: uv run pytest --cov=src --cov-append -m serial
+  coverage-parallel-combine-ok:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run coverage run --parallel-mode -m pytest -n 4
+      - run: uv run coverage combine
+  coverage-single-file-ok:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest --cov=src tests/test_smoke.py
+"""
+        no_xdist_cov_wf = """\
+name: Serial Coverage Without Xdist
+on: [pull_request]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv run pytest --cov=src
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "cov.yml").write_text(wf_yaml, encoding="utf-8")
+            (wf_dir / "no_xdist_cov.yml").write_text(no_xdist_cov_wf, encoding="utf-8")
+
+            data = audit_ci.audit_repo(root)
+            cov_findings = {
+                (f["file"], f["job"]): f
+                for f in data["findings"]
+                if f["rule"] == "serial-coverage-pytest"
+            }
+            asym_findings = [
+                f for f in data["findings"] if f["rule"] == "asymmetric-os-xdist"
+            ]
+
+            expected_cov_keys = {
+                (".github/workflows/cov.yml", "coverage-pytest-cov"),
+                (".github/workflows/cov.yml", "coverage-run-module"),
+                (".github/workflows/cov.yml", "coverage-n0-disabled"),
+                (".github/workflows/cov.yml", "matrix-mixed-cov"),
+            }
+            self.assertEqual(set(cov_findings.keys()), expected_cov_keys)
+            # Coverage jobs must not double-trigger asymmetric-os-xdist
+            self.assertEqual(asym_findings, [])
+
+            for key in expected_cov_keys:
+                self.assertEqual(cov_findings[key]["severity"], "medium")
+                self.assertIn("coverage combine", cov_findings[key]["fix"])
+                self.assertIn("coverage %", cov_findings[key]["fix"])
+
+    def test_skills_include_upstream_pr_verification_discipline(self) -> None:
+        for rel in ("skills/test-speed-audit/SKILL.md", "skills/ci-turbo/SKILL.md"):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("Upstream PR & Verification Discipline", text)
+            self.assertIn("atomic, single-concern PRs", text)
+            self.assertIn("parallel_ids", text)
+            self.assertIn("3 consecutive runs before vs. 3", text)
 
 
 if __name__ == "__main__":

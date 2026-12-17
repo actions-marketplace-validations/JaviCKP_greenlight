@@ -112,3 +112,11 @@ Never declare completion until all five checks pass and are reported:
    - Rust: `cargo nextest run` green across all workspace targets with 0 leaked subprocesses.
 4. **Determinism / Fidelity Parity:** For E2E replays, PDF/report renders, or fixture generators, confirm canonical SHA-256 hashes match baseline.
 5. **Refresh Duration & Shard Maps:** Regenerate `.ci/durations.json` automatically via `python <plugin_root>/scripts/ci_history.py --generate-durations` after >25% speedups.
+
+---
+
+## Upstream PR & Verification Discipline
+
+- **Split into atomic, single-concern PRs:** Keep OS parallelization (e.g., Windows/macOS `pytest-xdist`), core test-hotspot fixes, and parallel coverage in separate PRs rather than one mega-PR so maintainers can review, bisect, and merge each lever independently.
+- **Prove exact test-ID partition equality & count parity:** Whenever splitting parallel + serial phases (`-m "not serial"` + `-m serial`), verify `parallel_ids ∪ serial_ids == full_ids` and `parallel_ids ∩ serial_ids == ∅`, and report identical passing, skip, and coverage % counts before vs. after.
+- **Benchmark 3x before vs. 3x after on small CI cache tweaks:** For Go/Node/Python setup-cache changes, measure 3 consecutive runs before vs. 3 warm runs after to confirm cache save/restore overhead does not cancel out the speedup.

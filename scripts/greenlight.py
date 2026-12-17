@@ -55,6 +55,8 @@ _CI_RULE_WEIGHTS: dict[str, tuple[float, float, float]] = {
     "cargo-incremental-with-sccache": (12.0, 20.0, 2.0),
     "missing-rust-cache": (10.0, 18.0, 2.5),
     "duplicate-rust-cache": (5.0, 10.0, 0.8),
+    "asymmetric-os-xdist": (10.0, 18.0, 2.5),
+    "serial-coverage-pytest": (6.0, 12.0, 1.5),
     "pip-without-uv-or-cache": (10.0, 18.0, 1.2),
     "postgres-without-tmpfs": (6.0, 12.0, 1.5),
     "unsharded-playwright": (7.0, 12.0, 3.0),

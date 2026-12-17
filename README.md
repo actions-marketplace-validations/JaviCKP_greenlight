@@ -76,6 +76,29 @@ mkdir -p .agents/skills && cp -r /tmp/greenlight/skills/* .agents/skills/
     mode: both # posts scorecard to Job Summary + blocks deleted/weakened assertions
 ```
 
+## Merged in the Wild
+
+**13 PRs merged upstream across 10 active open-source repositories (>380k combined GitHub stars)** from Greenlight CI & test-suite profiling, with zero dropped tests and zero weakened assertions:
+
+> **Featured highlight: [`openai/openai-agents-python`](https://github.com/openai/openai-agents-python) (31k+ ★)**
+> Profiling and patches shared in [#6781](https://github.com/openai/openai-agents-python/issues/6781) were picked up by OpenAI engineers and landed across **4 merged PRs in one night** ([#6787](https://github.com/openai/openai-agents-python/pull/6787), [#6792](https://github.com/openai/openai-agents-python/pull/6792), [#6793](https://github.com/openai/openai-agents-python/pull/6793), [#6796](https://github.com/openai/openai-agents-python/pull/6796)):
+> - **Windows CI jobs:** `~8-10m` -> **`3m21s` (Py 3.13) / `4m34s` (Py 3.10)** via parallel `pytest-xdist` + isolated `serial` phase
+> - **Python 3.14 coverage step:** `247s` -> **`137s`** on GitHub Actions (**14,523 passing tests, 66 skips, 93% coverage identical**)
+> - **Test hotspots:** reused Git repo setup, removed tracing timer delays, and kept mocked MCP stdio connections in memory
+
+| Repository | Stars | Merged PR(s) | What Landed |
+| :-- | --: | :-- | :-- |
+| [`langgenius/dify`](https://github.com/langgenius/dify) | 163.2k | [#48738](https://github.com/langgenius/dify/pull/48738) | Linear `ast-grep` prefilter for `no-spec-mock` guard (**`35.4×` faster**, `66.2s -> 1.87s` local, `96s -> 2-3s` CI) |
+| [`tauri-apps/tauri`](https://github.com/tauri-apps/tauri) | 113.7k | [#16823](https://github.com/tauri-apps/tauri/pull/16823) | Use preinstalled `$ANDROID_NDK_LATEST_HOME` in `test-android.yml` (**`-2.37 GB` cache churn/PR**, `-3m36s` to `-4m23s`) |
+| [`openai/openai-agents-python`](https://github.com/openai/openai-agents-python) | 31.3k | [#6787](https://github.com/openai/openai-agents-python/pull/6787) [#6792](https://github.com/openai/openai-agents-python/pull/6792) [#6793](https://github.com/openai/openai-agents-python/pull/6793) [#6796](https://github.com/openai/openai-agents-python/pull/6796) | Parallel Windows CI (`~8-10m -> 3m21s-4m34s`), parallel Py 3.14 coverage (`247s -> 137s`), faster Git/tracing/MCP tests *(via [#6781](https://github.com/openai/openai-agents-python/issues/6781))* |
+| [`zhouxiaoka/autoclip`](https://github.com/zhouxiaoka/autoclip) | 24.3k | [#1241](https://github.com/zhouxiaoka/autoclip/pull/1241) | Workflow concurrency, job timeouts, and dependency caching on CI |
+| [`NVIDIA/auto-ontology`](https://github.com/NVIDIA/auto-ontology) | 20.3k | [#1084](https://github.com/NVIDIA/auto-ontology/pull/1084) | RAM-backed `tmpfs` for `pgvector:pg17` CI fixtures + `pnpm` caching |
+| [`GitoxideLabs/gitoxide`](https://github.com/GitoxideLabs/gitoxide) | 12.3k | [#3356](https://github.com/GitoxideLabs/gitoxide/pull/3356) | SHA-pinned `Swatinem/rust-cache` on `gix-reqwest` `unstable` and `wasm` matrix jobs |
+| [`lance-format/lance`](https://github.com/lance-format/lance) | 7.5k | [#12783](https://github.com/lance-format/lance/pull/12783) | `rust-cache` on `linux-memtest` release builds + cached `uv pip install` for ML wheels |
+| [`t8y2/motty`](https://github.com/t8y2/motty) | 4.4k | [#3273](https://github.com/t8y2/motty/pull/3273) | Dropped redundant `-count=1` + rolling `GOCACHE` reuse across Linux and Windows |
+| [`Downvid/downvid`](https://github.com/Downvid/downvid) | 2.1k | [#119](https://github.com/Downvid/downvid/pull/119) | Enabled `setup-go` (`app/go.sum`) and `pnpm` caching across Linux, macOS, and Windows |
+| [`mxsm/rocketmq-rust`](https://github.com/mxsm/rocketmq-rust) | 1.6k | [#14753](https://github.com/mxsm/rocketmq-rust/pull/14753) | `Swatinem/rust-cache` on contract jobs + `tmpfs` for Postgres 17 integration tests |
+
 ## Reproducible Public Holdout Benchmark
 
 Run `python scripts/greenlight.py <repo>` on this fixed holdout set of 10 large
@@ -100,19 +123,6 @@ You can also run live telemetry against any public repo right now:
 ```sh
 python scripts/ci_history.py --repo pydantic/pydantic --workflow ci.yml --limit 10
 ```
-
-## Merged in the Wild
-
-Real CI optimizations surfaced by Greenlight and merged upstream into active open-source repositories:
-
-| Repository | Merged PR | What landed |
-| :-- | :-- | :-- |
-| [`NVIDIA/auto-ontology`](https://github.com/NVIDIA/auto-ontology) | [#1084](https://github.com/NVIDIA/auto-ontology/pull/1084) | RAM-backed `tmpfs` for `pgvector:pg17` CI fixtures + `pnpm` caching |
-| [`GitoxideLabs/gitoxide`](https://github.com/GitoxideLabs/gitoxide) | [#3356](https://github.com/GitoxideLabs/gitoxide/pull/3356) | SHA-pinned `Swatinem/rust-cache` on `gix-reqwest` `unstable` and `wasm` matrix jobs |
-| [`lance-format/lance`](https://github.com/lance-format/lance) | [#12783](https://github.com/lance-format/lance/pull/12783) | `rust-cache` on `linux-memtest` release builds + cached `uv pip install` for ML wheels |
-| [`t8y2/motty`](https://github.com/t8y2/motty) | [#3273](https://github.com/t8y2/motty/pull/3273) | Dropped redundant `-count=1` + rolling `GOCACHE` reuse across Linux and Windows |
-| [`Downvid/downvid`](https://github.com/Downvid/downvid) | [#119](https://github.com/Downvid/downvid/pull/119) | Enabled `setup-go` (`app/go.sum`) and `pnpm` caching across Linux, macOS, and Windows |
-| [`mxsm/rocketmq-rust`](https://github.com/mxsm/rocketmq-rust) | [#14753](https://github.com/mxsm/rocketmq-rust/pull/14753) | `Swatinem/rust-cache` on contract jobs + `tmpfs` for Postgres 17 integration tests |
 
 ## Production Case Studies
 

@@ -93,3 +93,11 @@ Before merging CI changes, verify and report all four proofs:
 2. **Rule #2 Integrity Gate:** Run `python <plugin_root>/scripts/verify_integrity.py verify . --base main` (0 deleted tests/assertions, 0 new skips/xfails/.only, 0 `|| true`/`continue-on-error: true`, 0 inflated retries).
 3. **Warm Cache & Strict Audit Proof:** Confirm `audit_ci.py . --strict` passes and cache hits occur on a code-only commit.
 4. **Branch Protection & Merge Queue Safety:** Confirm docs-only PR, full-stack PR, and `merge_group` resolve `ci-gate` cleanly.
+
+---
+
+## Upstream PR & Verification Discipline
+
+- **Split multi-layer speedups into atomic, single-concern PRs:** Land OS parallelization (Windows/macOS `pytest-xdist`), test-hotspot cleanups, and parallel coverage as separate PRs instead of one mega-PR so each change is trivial to review and revert.
+- **Prove exact test-ID partition equality & count parity:** When pairing `pytest -n ... -m "not serial"` with a `-m serial` phase (or parallel coverage + `coverage combine`), prove `parallel_ids ∪ serial_ids == full_ids` and `parallel_ids ∩ serial_ids == ∅`, plus identical passing, skip, and coverage % counts before vs. after.
+- **Benchmark 3x before vs. 3x after on small CI cache tweaks:** For Go/Node/Python setup-cache additions, compare 3 consecutive runs before vs. 3 warm runs after to confirm cache save/restore overhead does not erase the net wall-time gain.

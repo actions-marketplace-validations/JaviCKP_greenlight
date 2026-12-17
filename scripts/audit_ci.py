@@ -707,6 +707,32 @@ UV_INSTALL_LINE_RE = re.compile(
     r"\b(?:uv\s+(?:pip\s+install|sync|add|tool\s+install|run\b[^\n]*--with)|pip3?\s+install)\b",
     re.I,
 )
+PYTEST_NON_EXEC_FLAG_RE = re.compile(
+    r"(?:^|\s)(?:--version|--help|-h|--fixtures|--markers|--collect-only|--co)(?:\s|$)",
+    re.I,
+)
+PYTEST_XDIST_DISABLED_RE = re.compile(
+    r"(?:^|\s)(?:-n\s*=?0\b|--numprocesses(?:=|\s+)0\b)",
+    re.I,
+)
+PYTEST_XDIST_ENABLED_RE = re.compile(
+    r"(?:^|\s)(?:-n(?:\s*=?\s*(?:auto|logical|[1-9]\d*|\$\{\{[^}]+\}\})|(?:auto|logical|[1-9]\d*))|--numprocesses(?:=|\s+)(?:auto|logical|[1-9]\d*|\$\{\{[^}]+\}\}))(?:\s|$|['\"])",
+    re.I,
+)
+PYTEST_COV_RE = re.compile(
+    r"(?:(?:^|\s)--cov(?:=|\s|$)|\bcoverage\s+run\b)",
+    re.I,
+)
+PYTEST_FOCUSED_JOB_RE = re.compile(
+    r"\b(?:smoke|contract|serial|sanity|quick|doctest|e2e|browser|playwright|benchmark|bench|compat|packaging|wheel|sdist|install|import|minimal)\b",
+    re.I,
+)
+PYTEST_FOCUSED_MARKER_RE = re.compile(
+    r"(?<!not )\b(?:serial|smoke|contract|doctest|e2e|browser|playwright|benchmark|bench)\b|\bnot (?:parallel|xdist|concurrent)\b",
+    re.I,
+)
+PYTEST_OS_WINDOWS_MACOS_RE = re.compile(r"\b(?:windows|macos|osx)\b", re.I)
+PYTEST_OS_LINUX_RE = re.compile(r"\b(?:ubuntu|linux)\b", re.I)
 
 EOL_ACTIONS: dict[str, tuple[int, str]] = {
     "actions/checkout": (3, "actions/checkout@v7"),
@@ -1237,7 +1263,314 @@ def audit_workflow(
             )
         )
 
+    # 7. Cross-job pytest-xdist asymmetry (`asymmetric-os-xdist`) & serial coverage (`serial-coverage-pytest`)
+    _audit_workflow_pytest_xdist_and_coverage(wf, composite_actions, findings)
+
     return findings
+
+
+def _extract_pytest_commands(run_text: str) -> list[str]:
+    """Extract active `pytest` execution commands from a shell script (excluding installs/collect-only)."""
+    active = _active_shell_lines(run_text)
+    if not active or "pytest" not in active.lower():
+        return []
+    joined = re.sub(r"\\\s*\n\s*", " ", active)
+    cmds: list[str] = []
+    for seg in re.split(r"(?:\n|&&|\|\||;)", joined):
+        s = seg.strip()
+        if not s or "pytest" not in s.lower():
+            continue
+        while True:
+            m_lead = re.match(
+                r"^(?:(?:then|do|else|elif|time|exec|!)\s+|timeout\s+\S+\s+|[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|\S+)\s+)",
+                s,
+            )
+            if not m_lead:
+                break
+            s = s[m_lead.end() :].lstrip()
+        if re.match(
+            r"^(?:pip3?|uv\s+(?:pip|add|sync|tool\s+install|lock|venv)|poetry\s+(?:add|install)|echo|printf|grep|rg|cat|which|command\s+-v|type)\b",
+            s,
+            re.I,
+        ):
+            continue
+        is_pytest_exec = bool(
+            re.match(r"^(?:\S*[/\\])?pytest(?:\.exe)?\b", s, re.I)
+            or re.match(
+                r"^(?:\S*[/\\])?(?:python3?(?:\.\d+)?|py)(?:\.exe)?\s+(?:-[^\s]+\s+)*-m\s+pytest\b",
+                s,
+                re.I,
+            )
+            or re.match(
+                r"^(?:(?:\S*[/\\])?(?:python3?(?:\.\d+)?|py)(?:\.exe)?\s+-m\s+)?(?:\S*[/\\])?coverage(?:\.exe)?\s+run\b[^\n]*\bpytest\b",
+                s,
+                re.I,
+            )
+            or re.match(
+                r"^(?:uv|poetry|pdm|pipenv|hatch|rye|tox)\s+run\b[^\n]*\bpytest\b",
+                s,
+                re.I,
+            )
+            or re.match(r"^xvfb-run\b[^\n]*\bpytest\b", s, re.I)
+        )
+        if not is_pytest_exec:
+            continue
+        if PYTEST_NON_EXEC_FLAG_RE.search(s):
+            continue
+        cmds.append(s)
+    return cmds
+
+
+def _pytest_cmd_has_xdist(cmd: str, addopts: str = "") -> bool:
+    if PYTEST_XDIST_DISABLED_RE.search(cmd):
+        return False
+    if PYTEST_XDIST_ENABLED_RE.search(cmd):
+        return True
+    if (
+        addopts
+        and not PYTEST_XDIST_DISABLED_RE.search(addopts)
+        and PYTEST_XDIST_ENABLED_RE.search(addopts)
+    ):
+        return True
+    return False
+
+
+def _is_focused_or_serial_pytest_cmd(cmd: str) -> bool:
+    py_targets = re.findall(r"(?:^|\s)(?!-)([^\s'\"]+\.py(?:::\S+)?)(?:\s|$|['\"])", cmd)
+    if py_targets and len(py_targets) <= 2:
+        return True
+
+    if re.search(
+        r"(?:^|\s)[^\s'\"]*(?:^|[/\\])(?:smoke|contract|serial|sanity|e2e|browser|playwright|doctest|benchmark)(?:[/\\]|\s|$)",
+        cmd,
+        re.I,
+    ):
+        return True
+
+    if re.search(r"(?:^|\s)--doctest-(?:modules|glob)\b", cmd, re.I):
+        return True
+
+    for m_match in re.finditer(
+        r"""(?:^|\s)-m(?:\s*=\s*|\s+)(?:'([^']*)'|"([^"]*)"|([^\s]+))""",
+        cmd,
+    ):
+        expr = " ".join(
+            (m_match.group(1) or m_match.group(2) or m_match.group(3) or "").split()
+        )
+        if expr and PYTEST_FOCUSED_MARKER_RE.search(expr):
+            return True
+
+    for k_match in re.finditer(
+        r"""(?:^|\s)-k(?:\s*=\s*|\s+)(?:'([^']*)'|"([^"]*)"|([^\s]+))""",
+        cmd,
+    ):
+        expr = " ".join(
+            (k_match.group(1) or k_match.group(2) or k_match.group(3) or "").split()
+        )
+        if expr and not re.match(r"^not\b", expr, re.I):
+            return True
+
+    return False
+
+
+def _audit_workflow_pytest_xdist_and_coverage(
+    wf: WorkflowInfo,
+    composite_actions: dict[str, list[StepInfo]] | None,
+    findings: list[Finding],
+) -> None:
+    fname = Path(wf.path).stem
+    if (
+        wf.has_release_trigger
+        or wf.has_push_tags_only
+        or NON_CI_WORKFLOW_RE.search(fname)
+        or NON_CI_WORKFLOW_RE.search(wf.name)
+    ):
+        return
+
+    wf_addopts = wf.env_map.get("PYTEST_ADDOPTS", ("", 0))[0]
+    job_records: dict[str, dict[str, Any]] = {}
+
+    for job_id, job in wf.jobs.items():
+        if job.uses:
+            continue
+        job_label = f"{job_id} {job.name}"
+        if GATE_OR_RELEASE_JOB_RE.search(job_label):
+            continue
+        expanded_steps = _expand_job_steps(job, composite_actions)
+        base_addopts = job.env_map.get("PYTEST_ADDOPTS", (wf_addopts, 0))[0]
+        entries: list[dict[str, Any]] = []
+        for step in expanded_steps:
+            step_addopts = step.env_map.get("PYTEST_ADDOPTS", (base_addopts, 0))[0]
+            cmds = _extract_pytest_commands(step.run)
+            if not cmds:
+                continue
+            step_line = (step.run_line or step.line) if step in job.steps else job.line
+            for cmd in cmds:
+                entries.append(
+                    {
+                        "step": step,
+                        "cmd": cmd,
+                        "line": step_line,
+                        "has_xdist": _pytest_cmd_has_xdist(cmd, step_addopts),
+                        "is_cov": bool(
+                            PYTEST_COV_RE.search(cmd)
+                            or (step_addopts and PYTEST_COV_RE.search(step_addopts))
+                        ),
+                        "is_focused": _is_focused_or_serial_pytest_cmd(cmd),
+                        "is_cov_append": bool(
+                            re.search(r"(?:^|\s)--cov-append\b", cmd, re.I)
+                        ),
+                    }
+                )
+        if entries:
+            job_records[job_id] = {
+                "job": job,
+                "label": job_label,
+                "entries": entries,
+                "has_any_xdist": any(e["has_xdist"] for e in entries),
+                "has_parallel_cov": any(e["is_cov"] and e["has_xdist"] for e in entries),
+            }
+
+    xdist_jobs = [jid for jid, rec in job_records.items() if rec["has_any_xdist"]]
+    if not xdist_jobs:
+        return
+
+    for job_id, rec in job_records.items():
+        job = rec["job"]
+        job_label = rec["label"]
+        entries = rec["entries"]
+        other_xdist = [j for j in xdist_jobs if j != job_id]
+        xdist_preview = ", ".join(f"`{j}`" for j in (other_xdist or xdist_jobs)[:3])
+
+        # 7a. serial-coverage-pytest: workflow uses pytest-xdist, yet coverage runs serially
+        flagged_serial_cov = False
+        if not rec["has_parallel_cov"]:
+            serial_cov_entry = next(
+                (
+                    e
+                    for e in entries
+                    if e["is_cov"]
+                    and not e["has_xdist"]
+                    and not e["is_focused"]
+                    and not e["is_cov_append"]
+                ),
+                None,
+            )
+            if serial_cov_entry is not None:
+                flagged_serial_cov = True
+                peer_desc = (
+                    f"sibling job(s) ({xdist_preview})"
+                    if other_xdist
+                    else "other test step(s) in this job"
+                )
+                findings.append(
+                    Finding(
+                        rule="serial-coverage-pytest",
+                        severity="medium",
+                        file=wf.path,
+                        line=serial_cov_entry["line"],
+                        job=job_id,
+                        message=(
+                            f"Coverage job `{job_id}` runs pytest coverage serially on 1 core without `-n`/`--numprocesses` "
+                            f"while {peer_desc} in the same workflow already use `pytest-xdist`."
+                        ),
+                        fix=(
+                            "Run coverage in parallel with `pytest -n auto --cov=...` (or worker-isolated `.coverage` files "
+                            "with `coverage run --parallel-mode` / `COVERAGE_FILE` + `coverage combine`, plus a separate "
+                            "`--cov-append -m serial` step if needed) and verify identical passing test count, skip count, and coverage %."
+                        ),
+                    )
+                )
+
+        if flagged_serial_cov:
+            continue
+
+        if PYTEST_FOCUSED_JOB_RE.search(job_label):
+            continue
+
+        # 7b. asymmetric-os-xdist: cross-job or OS-conditional serial pytest when workflow uses xdist
+        if not rec["has_any_xdist"] and other_xdist:
+            serial_entry = next(
+                (
+                    e
+                    for e in entries
+                    if not e["has_xdist"] and not e["is_cov"] and not e["is_focused"]
+                ),
+                None,
+            )
+            if serial_entry is not None:
+                is_win_or_mac = bool(
+                    PYTEST_OS_WINDOWS_MACOS_RE.search(job.runs_on)
+                    or PYTEST_OS_WINDOWS_MACOS_RE.search(job_label)
+                )
+                sev = "high" if is_win_or_mac else "medium"
+                os_hint = job.runs_on or "serial runner"
+                findings.append(
+                    Finding(
+                        rule="asymmetric-os-xdist",
+                        severity=sev,
+                        file=wf.path,
+                        line=serial_entry["line"],
+                        job=job_id,
+                        message=(
+                            f"Job `{job_id}` (`{os_hint}`) runs `pytest` serially without `-n`/`--numprocesses` "
+                            f"while sibling job(s) ({xdist_preview}) in the same workflow already use `pytest-xdist`."
+                        ),
+                        fix=(
+                            'Mirror the Linux parallel pattern on Windows/macOS: run `pytest -n auto -m "not serial"` '
+                            "(or match the Linux `-n` worker count) followed by a dedicated `pytest -m serial` phase, "
+                            "and verify exact test-ID partition equality (`parallel_ids ∪ serial_ids == full_ids`, "
+                            "`parallel_ids ∩ serial_ids == ∅`) with identical passing/skip counts."
+                        ),
+                    )
+                )
+        elif rec["has_any_xdist"]:
+            has_linux_xdist_step = any(
+                e["has_xdist"]
+                and e["step"].if_cond
+                and PYTEST_OS_LINUX_RE.search(e["step"].if_cond)
+                for e in entries
+            )
+            if has_linux_xdist_step:
+                os_serial_entry = next(
+                    (
+                        e
+                        for e in entries
+                        if not e["has_xdist"]
+                        and not e["is_cov"]
+                        and not e["is_focused"]
+                        and e["step"].if_cond
+                        and (
+                            PYTEST_OS_WINDOWS_MACOS_RE.search(e["step"].if_cond)
+                            or re.search(
+                                r"runner\.os\s*!=\s*['\"]Linux['\"]",
+                                e["step"].if_cond,
+                                re.I,
+                            )
+                        )
+                    ),
+                    None,
+                )
+                if os_serial_entry is not None:
+                    findings.append(
+                        Finding(
+                            rule="asymmetric-os-xdist",
+                            severity="high",
+                            file=wf.path,
+                            line=os_serial_entry["line"],
+                            job=job_id,
+                            message=(
+                                f"Job `{job_id}` runs `pytest` serially on Windows/macOS (`if: {os_serial_entry['step'].if_cond}`) "
+                                "while its Linux step already uses `pytest-xdist`."
+                            ),
+                            fix=(
+                                'Mirror the Linux parallel pattern on Windows/macOS: run `pytest -n auto -m "not serial"` '
+                                "(or match the Linux `-n` worker count) followed by a dedicated `pytest -m serial` phase, "
+                                "and verify exact test-ID partition equality (`parallel_ids ∪ serial_ids == full_ids`, "
+                                "`parallel_ids ∩ serial_ids == ∅`) with identical passing/skip counts."
+                            ),
+                        )
+                    )
 
 
 def _audit_job_caches_and_footguns(

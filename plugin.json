@@ -1,6 +1,6 @@
 {
   "name": "greenlight",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Green CI at light speed: full Agent Plugin (slash commands, per-workflow live GitHub Actions telemetry & JUnit durations generator, calibrated GitHub Actions / GitLab CI / Dockerfile / test-suite auditors, Rule #2 anti-cheat guardrail + runner-collection verifier, and 5-layer skills) that pushes test suites and CI pipelines toward the hardware floor without weakening assertions or isolation.",
   "author": {
     "name": "JaviCKP",
