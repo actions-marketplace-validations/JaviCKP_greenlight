@@ -116,6 +116,15 @@ JVM_FILES = frozenset(
 )
 
 COMPOSE_RE = re.compile(r"^(?:docker-)?compose(?:\.[a-z0-9_-]+)?\.ya?ml$", re.I)
+JS_TS_TEST_FILE_RE = re.compile(
+    r"(?:(?:\.(?:test|spec)|[-_]test)\.(?:[cm]?[tj]sx?)$|^test(?:[-_].+)?\.(?:[cm]?[tj]sx?)$)",
+    re.I,
+)
+JS_TS_EXTS = frozenset({".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"})
+NODE_TEST_IMPORT_RE = re.compile(
+    r"""(?:\bfrom\s+['"]node:test['"]|\brequire\s*\(\s*['"]node:test['"]\s*\)|\bimport\s*\(\s*['"]node:test['"]\s*\))"""
+)
+NODE_TEST_CLI_RE = re.compile(r"\bnode\b[^\"'\n;|&]*\s--test\b")
 
 TEXT_INSPECT_EXACT = frozenset(
     {
@@ -202,6 +211,7 @@ def detect_repo(root: Path) -> dict[str, Any]:
 
     # Walk repository with bounded depth and ignored directories
     root_parts = len(root.parts)
+    node_test_files_checked = 0
     for dirpath, dirnames, filenames in os.walk(root):
         current = Path(dirpath)
         depth = len(current.parts) - root_parts
@@ -209,6 +219,10 @@ def detect_repo(root: Path) -> dict[str, Any]:
             d
             for d in dirnames
             if d not in IGNORE_DIRS and (depth < MAX_DEPTH)
+        )
+        in_test_dir = any(
+            part.lower() in {"test", "tests"}
+            for part in current.relative_to(root).parts
         )
 
         for fname in sorted(filenames):
@@ -288,6 +302,19 @@ def detect_repo(root: Path) -> dict[str, Any]:
                     add_runner,
                     is_compose=False,
                 )
+            elif (
+                node_test_files_checked < 40
+                and len(runner_evidence.get("node_test", [])) < 6
+                and (
+                    JS_TS_TEST_FILE_RE.search(fname) is not None
+                    or (in_test_dir and fpath.suffix.lower() in JS_TS_EXTS)
+                )
+            ):
+                node_test_files_checked += 1
+                test_text = _safe_read(fpath)
+                if test_text and NODE_TEST_IMPORT_RE.search(test_text):
+                    add_runner("node_test", rel_path)
+                    _add_unique(stack_evidence["typescript-js"], rel_path)
 
     for rel_wf, text in workflow_texts:
         _inspect_workflow_text(rel_wf, text, add_db, add_runner, stack_evidence)
@@ -403,6 +430,8 @@ def _inspect_text(
         add_runner("vitest", rel_path)
     if re.search(r"\bjest\b", low) and rel_path.endswith("package.json"):
         add_runner("jest", rel_path)
+    if NODE_TEST_CLI_RE.search(low) and rel_path.endswith("package.json"):
+        add_runner("node_test", rel_path)
     if re.search(r"\bnextest\b", low):
         add_runner("nextest", rel_path)
     if re.search(r"\bgotestsum\b", low):
@@ -433,6 +462,8 @@ def _inspect_workflow_text(
         add_runner("gotestsum", rel_wf)
     if re.search(r"\bgolangci-lint\b", low):
         add_runner("golangci-lint", rel_wf)
+    if re.search(r"\bnode\b[^\n;|&]*\s--test\b", low):
+        add_runner("node_test", rel_wf)
     if re.search(r"\bplaywright\s+(?:install|test)\b", low):
         _add_unique(stack_evidence["playwright"], rel_wf)
     if re.search(r"\bpostgres(?::\d+|\b)", low):
@@ -502,6 +533,21 @@ def _build_baseline_commands(
                 "baseline": "bun test",
                 "deep_profile": "bun test --timeout 10000 <slow_file>",
                 "affected_pr": affected,
+            }
+        elif (
+            "node_test" in runners
+            and "vitest" not in runners
+            and "jest" not in runners
+        ):
+            node_affected = (
+                affected
+                if ("turbo" in runners or "nx" in runners)
+                else "node --test <changed_test_files>"
+            )
+            cmds["typescript-js"] = {
+                "baseline": "node --test --test-reporter=spec",
+                "deep_profile": "node --cpu-prof --test <slow_file>",
+                "affected_pr": node_affected,
             }
         else:
             cmds["typescript-js"] = {

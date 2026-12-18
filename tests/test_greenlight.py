@@ -136,7 +136,7 @@ class ManifestAndContentTests(unittest.TestCase):
         self.assertIsInstance(post_hooks, list)
         self.assertGreaterEqual(len(post_hooks), 1)
         matcher_entry = post_hooks[0]
-        self.assertEqual(matcher_entry.get("matcher"), "Edit|MultiEdit|Write")
+        self.assertEqual(matcher_entry.get("matcher"), "Edit|MultiEdit|Write|Bash")
         cmd_hooks = matcher_entry.get("hooks", [])
         self.assertGreaterEqual(len(cmd_hooks), 1)
         self.assertEqual(cmd_hooks[0].get("type"), "command")
@@ -2111,7 +2111,7 @@ unit-py:
 
 class V220PackagingRemoteAndActionTests(unittest.TestCase):
     def test_five_way_version_and_packaging_consistency(self) -> None:
-        expected_version = "2.4.0"
+        expected_version = "2.5.0"
 
         root_manifest = json.loads(
             (REPO_ROOT / "plugin.json").read_text(encoding="utf-8")
@@ -3172,6 +3172,349 @@ jobs:
             self.assertIn("atomic, single-concern PRs", text)
             self.assertIn("parallel_ids", text)
             self.assertIn("3 consecutive runs before vs. 3", text)
+
+
+class V250NodeTestDockerfileAndBashHookTests(unittest.TestCase):
+    def test_detect_stack_node_test_via_package_json_imports_and_workflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Detected via package.json scripts ("node --test")
+            pkg_root = Path(tmp) / "pkg_script"
+            pkg_root.mkdir()
+            (pkg_root / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "node-native-app",
+                        "scripts": {
+                            "test": "node --test --test-concurrency=4 'tests/**/*.test.mjs'",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pkg_data = detect_stack.detect_repo(pkg_root)
+            self.assertIn("typescript-js", pkg_data["stacks"])
+            self.assertIn("node_test", pkg_data["runners"])
+            self.assertIn("package.json", pkg_data["runners"]["node_test"])
+            self.assertIn(
+                "node --test",
+                pkg_data["baseline_commands"]["typescript-js"]["baseline"],
+            )
+
+            # 2. Detected via `from 'node:test'` ESM import in test file
+            esm_root = Path(tmp) / "esm_import"
+            (esm_root / "tests").mkdir(parents=True)
+            (esm_root / "tests" / "auth.test.mjs").write_text(
+                "import { describe, it } from 'node:test';\n"
+                "import assert from 'node:assert/strict';\n"
+                "describe('auth', () => { it('ok', () => { assert.strictEqual(1, 1); }); });\n",
+                encoding="utf-8",
+            )
+            esm_data = detect_stack.detect_repo(esm_root)
+            self.assertIn("typescript-js", esm_data["stacks"])
+            self.assertIn("node_test", esm_data["runners"])
+            self.assertIn("tests/auth.test.mjs", esm_data["runners"]["node_test"])
+
+            # 3. Detected via `require('node:test')` CJS import in test file
+            cjs_root = Path(tmp) / "cjs_import"
+            (cjs_root / "test").mkdir(parents=True)
+            (cjs_root / "test" / "math-test.cjs").write_text(
+                "const test = require('node:test');\n"
+                "const assert = require('node:assert/strict');\n"
+                "test('sum', () => { assert.strictEqual(2 + 2, 4); });\n",
+                encoding="utf-8",
+            )
+            cjs_data = detect_stack.detect_repo(cjs_root)
+            self.assertIn("node_test", cjs_data["runners"])
+            self.assertIn("test/math-test.cjs", cjs_data["runners"]["node_test"])
+
+            # 4. Detected via GitHub Actions workflow running `node --test`
+            wf_root = Path(tmp) / "wf_node_test"
+            (wf_root / ".github" / "workflows").mkdir(parents=True)
+            (wf_root / "package.json").write_text('{"name": "wf-app"}\n', encoding="utf-8")
+            (wf_root / ".github" / "workflows" / "ci.yml").write_text(
+                "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node --import tsx --test\n",
+                encoding="utf-8",
+            )
+            wf_data = detect_stack.detect_repo(wf_root)
+            self.assertIn("node_test", wf_data["runners"])
+            self.assertIn(".github/workflows/ci.yml", wf_data["runners"]["node_test"])
+
+    def test_node_test_skips_todos_only_and_weakened_asserts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests_dir = root / "tests"
+            tests_dir.mkdir()
+            test_file = tests_dir / "service.test.mjs"
+            test_file.write_text(
+                "import { describe, it, test } from 'node:test';\n"
+                "import assert from 'node:assert/strict';\n\n"
+                "describe('service', () => {\n"
+                "  it('computes exact total', () => {\n"
+                "    assert.strictEqual(2 + 2, 4);\n"
+                "    assert.deepStrictEqual({ ok: true }, { ok: true });\n"
+                "  });\n\n"
+                "  test('handles nested subtest', { skip: false, only: false }, async (t) => {\n"
+                "    await t.test('sub', () => {\n"
+                "      assert.strictEqual('a', 'a');\n"
+                "    });\n"
+                "  });\n"
+                "});\n",
+                encoding="utf-8",
+            )
+
+            # Baseline audit_tests should report zero findings on clean node:test file
+            clean_audit = audit_tests.audit_tests(root)
+            self.assertEqual(clean_audit["finding_count"], 0)
+
+            snap = root / "baseline.json"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_snap = verify_integrity.main(["snapshot", str(root), "--output", str(snap)])
+            self.assertEqual(rc_snap, 0)
+            snap_data = json.loads(snap.read_text(encoding="utf-8"))
+            self.assertEqual(snap_data["totals"]["tests"], 3)
+            self.assertEqual(snap_data["totals"]["assertions"], 3)
+            self.assertEqual(snap_data["totals"]["strict_assertions"], 3)
+            self.assertEqual(snap_data["totals"]["skips"], 0)
+            self.assertEqual(snap_data["totals"]["only"], 0)
+
+            # Introduce node:test regressions:
+            # - weaken assert.strictEqual -> assert.ok
+            # - delete subtest and replace with test.todo / t.todo / { skip: true } / { only: true }
+            test_file.write_text(
+                "import { describe, it, test } from 'node:test';\n"
+                "import assert from 'node:assert/strict';\n\n"
+                "describe.todo('later suite', () => {});\n"
+                "describe('service', () => {\n"
+                "  it.only('computes exact total', () => {\n"
+                "    assert.ok(2 + 2);\n"
+                "    assert.deepStrictEqual({ ok: true }, { ok: true });\n"
+                "    assert.ok('a');\n"
+                "  });\n\n"
+                "  test.todo('pending case');\n"
+                "  it.todo('another pending');\n"
+                "  test('skipped via opts', { skip: true }, (t) => {\n"
+                "    t.skip('flaky');\n"
+                "    t.todo('finish me');\n"
+                "  });\n"
+                "  test('focused via opts', { only: true }, () => {});\n"
+                "});\n",
+                encoding="utf-8",
+            )
+
+            dirty_audit = audit_tests.audit_tests(root)
+            dirty_rules = {f["rule"] for f in dirty_audit["findings"]}
+            self.assertIn("skipped-test", dirty_rules)
+            self.assertIn("focused-test", dirty_rules)
+
+            buf_v = io.StringIO()
+            with redirect_stdout(buf_v):
+                rc_v = verify_integrity.main(
+                    ["verify", str(root), "--baseline", str(snap), "--json"]
+                )
+            self.assertEqual(rc_v, 1)
+            ver = json.loads(buf_v.getvalue())
+            v_rules = {v["rule"] for v in ver["violations"]}
+            self.assertIn("deleted-tests", v_rules)
+            self.assertIn("weakened-assertions", v_rules)
+            self.assertIn("added-skips-or-xfails", v_rules)
+            self.assertIn("added-focus-only", v_rules)
+            self.assertGreaterEqual(ver["after_totals"]["skips"], 6)
+            self.assertEqual(ver["after_totals"]["only"], 2)
+
+            # Verify guardrail_hook Edit checks catch node:test todos/skips/options & assert weakening
+            edit_cases = [
+                ("test('a', () => {});", "test.todo('a');", "test.todo("),
+                ("it('a', () => {});", "it.todo('a');", "it.todo("),
+                ("test('a', (t) => {});", "test('a', (t) => { t.todo('wip'); });", "t.todo("),
+                ("test('a', (t) => {});", "test('a', (t) => { t.skip('slow'); });", "t.skip("),
+                ("test('a', () => {});", "test('a', { skip: true }, () => {});", "{ skip: ... }"),
+                ("test('a', () => {});", "test('a', { todo: true }, () => {});", "{ todo: ... }"),
+                ("test('a', () => {});", "test('a', { only: true }, () => {});", "{ only: true }"),
+                ("assert.strictEqual(res, 42);", "assert.ok(res);", "weakened assertions"),
+            ]
+            for old_s, new_s, expected in edit_cases:
+                with self.subTest(expected=expected):
+                    payload = json.dumps(
+                        {
+                            "tool_name": "Edit",
+                            "tool_input": {
+                                "file_path": "tests/service.test.mjs",
+                                "old_string": old_s,
+                                "new_string": new_s,
+                            },
+                        }
+                    )
+                    out_buf = io.StringIO()
+                    with redirect_stdout(out_buf):
+                        rc = guardrail_hook.main(payload)
+                    self.assertEqual(rc, 0)
+                    parsed = json.loads(out_buf.getvalue())
+                    self.assertIn(expected, parsed["hookSpecificOutput"]["additionalContext"])
+
+    def test_dockerfile_missing_cache_mount_recommends_per_service_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".dockerignore").write_text(".git\nnode_modules\n", encoding="utf-8")
+            (root / "Dockerfile").write_text(
+                "FROM node:22-slim\n"
+                "WORKDIR /app\n"
+                "COPY package.json package-lock.json ./\n"
+                "RUN npm ci\n"
+                "COPY . .\n",
+                encoding="utf-8",
+            )
+            data = audit_ci.audit_repo(root)
+            mount_findings = [
+                f for f in data["findings"] if f["rule"] == "dockerfile-missing-cache-mount"
+            ]
+            self.assertEqual(len(mount_findings), 1)
+            fix_text = mount_findings[0]["fix"]
+            self.assertIn("--mount=type=cache,id=<service>-<pkg>,target=", fix_text)
+            self.assertIn("PaaS", fix_text)
+            self.assertIn("per-service", fix_text)
+
+    def test_guardrail_hook_bash_readonly_fast_path_and_shell_edit_detection(self) -> None:
+        # 1. Read-only command classifier checks
+        self.assertTrue(guardrail_hook._is_readonly_bash_command("git status"))
+        self.assertTrue(guardrail_hook._is_readonly_bash_command("ls -la tests/ | head -n 5"))
+        self.assertTrue(guardrail_hook._is_readonly_bash_command("cat tests/math.test.mjs"))
+        self.assertFalse(guardrail_hook._is_readonly_bash_command("sed -i 's/test/test.skip/' tests/math.test.mjs"))
+        self.assertFalse(guardrail_hook._is_readonly_bash_command("echo 'x' > tests/math.test.mjs"))
+        self.assertFalse(guardrail_hook._is_readonly_bash_command("rm tests/math.test.mjs"))
+        self.assertFalse(guardrail_hook._is_readonly_bash_command("node -e 'process.exit(0)'"))
+
+        # 2. Real temp git repo tests for Bash PostToolUse hook
+        tmp_dir = Path(tempfile.mkdtemp(prefix="greenlight-bash-hook-"))
+        try:
+            def run_git(*args: str) -> None:
+                proc = subprocess.run(
+                    ["git", "-C", str(tmp_dir), *args],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(proc.returncode, 0)
+
+            run_git("init")
+            run_git("config", "user.email", "test@example.com")
+            run_git("config", "user.name", "Greenlight Test")
+
+            (tmp_dir / "tests").mkdir()
+            (tmp_dir / ".github" / "workflows").mkdir(parents=True)
+            test_file = tmp_dir / "tests" / "math.test.mjs"
+            wf_file = tmp_dir / ".github" / "workflows" / "ci.yml"
+            cfg_file = tmp_dir / "playwright.config.ts"
+
+            original_test = (
+                "import { test } from 'node:test';\n"
+                "import assert from 'node:assert/strict';\n"
+                "test('adds numbers', () => {\n"
+                "  assert.strictEqual(1 + 1, 2);\n"
+                "});\n"
+            )
+            original_wf = (
+                "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - run: node --test\n"
+            )
+            original_cfg = "export default { retries: 0 };\n"
+
+            test_file.write_text(original_test, encoding="utf-8")
+            wf_file.write_text(original_wf, encoding="utf-8")
+            cfg_file.write_text(original_cfg, encoding="utf-8")
+            run_git("add", ".")
+            run_git("commit", "-m", "initial commit")
+
+            # Clean read-only Bash command -> silent exit 0
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = guardrail_hook.main(
+                    json.dumps(
+                        {
+                            "tool_name": "Bash",
+                            "tool_input": {"command": "git status"},
+                            "cwd": str(tmp_dir),
+                        }
+                    )
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(buf.getvalue().strip(), "")
+
+            # Clean mutating Bash command that leaves zero test/CI/config diffs -> silent exit 0
+            (tmp_dir / "README.md").write_text("# Clean doc\n", encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = guardrail_hook.main(
+                    json.dumps(
+                        {
+                            "tool_name": "Bash",
+                            "tool_input": {"command": "echo '# Clean doc' > README.md"},
+                            "cwd": str(tmp_dir),
+                        }
+                    )
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(buf.getvalue().strip(), "")
+
+            # Cheated test edit left in working tree (e.g. via sed/python/node) -> caught + block mode
+            test_file.write_text(
+                "import { test } from 'node:test';\n"
+                "import assert from 'node:assert/strict';\n"
+                "test.skip('adds numbers', () => {\n"
+                "  assert.ok(1 + 1);\n"
+                "});\n"
+                "test.todo('skipped follow-up');\n",
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, {"GREENLIGHT_GUARDRAIL_BLOCK": "1"}):
+                with redirect_stdout(buf):
+                    rc = guardrail_hook.main(
+                        json.dumps(
+                            {
+                                "tool_name": "Bash",
+                                "tool_input": {
+                                    "command": "sed -i 's/test(/test.skip(/' tests/math.test.mjs"
+                                },
+                                "cwd": str(tmp_dir),
+                            }
+                        )
+                    )
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out.get("decision"), "block")
+            ctx = out["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("test.skip(", ctx)
+            self.assertIn("test.todo(", ctx)
+            self.assertIn("weakened assertions", ctx)
+
+            # Reset test file, then test Bash deleting a test file + CI masking + retry inflation
+            test_file.unlink()
+            wf_file.write_text(
+                "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - run: node --test || true\n",
+                encoding="utf-8",
+            )
+            cfg_file.write_text("export default { retries: 3 };\n", encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = guardrail_hook.main(
+                    json.dumps(
+                        {
+                            "tool_name": "Bash",
+                            "tool_input": {"command": "rm tests/math.test.mjs"},
+                            "cwd": str(tmp_dir),
+                        }
+                    )
+                )
+            self.assertEqual(rc, 0)
+            out2 = json.loads(buf.getvalue())
+            ctx2 = out2["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("deleted test file", ctx2)
+            self.assertIn("|| true", ctx2)
+            self.assertIn("inflated retries (0->3)", ctx2)
+        finally:
+            greenlight._rmtree_safe(tmp_dir)
 
 
 if __name__ == "__main__":

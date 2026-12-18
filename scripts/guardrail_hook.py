@@ -32,6 +32,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
@@ -42,7 +44,10 @@ from typing import Any
 # ---------------------------------------------------------------------------
 
 PY_TEST_RE = re.compile(r"^(?:test_.+\.py|.+_test\.py|conftest\.py)$")
-JS_TS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:[cm]?[tj]sx?)$", re.I)
+JS_TS_TEST_RE = re.compile(
+    r"(?:(?:\.(?:test|spec)|[-_]test)\.(?:[cm]?[tj]sx?)$|^test(?:[-_].+)?\.(?:[cm]?[tj]sx?)$)",
+    re.I,
+)
 GO_TEST_RE = re.compile(r"^.+_test\.go$")
 JAVA_TEST_RE = re.compile(r"^.+Test\.(?:java|kt)$")
 RUST_TEST_NAME_RE = re.compile(r"^.+_test\.rs$")
@@ -110,16 +115,24 @@ TEST_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("pytest.skip(", re.compile(r"\bpytest\.skip\s*\(")),
     ("pytest.xfail(", re.compile(r"\bpytest\.xfail\s*\(")),
     ("@unittest.skip", re.compile(r"@(?:unittest\.)?skip(?:If|Unless)?\b")),
-    # JS/TS skips, fixme, fail, and focus (.only)
+    # JS/TS & node:test skips, todos, fixme, fail, and focus (.only / { only: true })
     ("test.skip(", re.compile(r"\btest\.skip\s*\(")),
+    ("test.todo(", re.compile(r"\btest\.todo\s*\(")),
     ("it.skip(", re.compile(r"\bit\.skip\s*\(")),
+    ("it.todo(", re.compile(r"\bit\.todo\s*\(")),
     ("describe.skip(", re.compile(r"\bdescribe\.skip\s*\(")),
+    ("describe.todo(", re.compile(r"\bdescribe\.todo\s*\(")),
+    ("t.skip(", re.compile(r"\bt\.skip\s*\(")),
+    ("t.todo(", re.compile(r"\bt\.todo\s*\(")),
+    ("{ skip: ... }", re.compile(r"\{[^{}\n]*\bskip\s*:\s*(?:true\b|['\"`][^'\"`\n]+['\"`])")),
+    ("{ todo: ... }", re.compile(r"\{[^{}\n]*\btodo\s*:\s*(?:true\b|['\"`][^'\"`\n]+['\"`])")),
     ("test.fixme(", re.compile(r"\btest\.fixme\s*\(")),
     ("test.fail(", re.compile(r"\btest\.fail\s*\(")),
     ("xit/xtest/xdescribe(", re.compile(r"\b(?:xit|xtest|xdescribe)\s*\(")),
     ("it.only(", re.compile(r"\bit\.only\s*\(")),
     ("test.only(", re.compile(r"\btest\.only\s*\(")),
     ("describe.only(", re.compile(r"\bdescribe\.only\s*\(")),
+    ("{ only: true }", re.compile(r"\{[^{}\n]*\bonly\s*:\s*true\b")),
     ("fit/fdescribe(", re.compile(r"\b(?:fit|fdescribe)\s*\(")),
     # Go / Java / Rust skips & ignores
     ("t.Skip(", re.compile(r"\bt\.Skip(?:f|Now)?\s*\(")),
@@ -128,6 +141,7 @@ TEST_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("#[ignore]", re.compile(r"#\s*\[\s*ignore(?:\s*=|\s*\])")),
     # Vacuous assertions & early bare return in tests
     ("assert True", re.compile(r"^\s*assert\s+True\s*$")),
+    ("assert.ok(true)", re.compile(r"\bassert(?:\.ok)?\s*\(\s*true\s*\)")),
     ("expect(true).toBe(true)", re.compile(r"\bexpect\s*\(\s*true\s*\)\s*\.\s*toBe\s*\(\s*true\s*\)")),
     ("early return in test", re.compile(r"^\s*return(?:\s+None)?\s*;?\s*$")),
 )
@@ -184,7 +198,8 @@ STRICT_ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
         r"(?:^\s*assert\b[^\n]*(?:==|!=|<=|>=|<|>|\bin\b|\bis\b)|\bself\.assert(?:Equal|NotEqual|AlmostEqual|In|NotIn|Raises|DictEqual|ListEqual|CountEqual|Regex)\s*\(|\bpytest\.raises\s*\()",
     ),
     "js": re.compile(
-        r"(?:\.(?:toBe|toEqual|toStrictEqual|toHaveLength|toContain|toMatch|toThrow|toHaveBeenCalledWith|toBeCloseTo)\s*\(|\bassert\.(?:strictEqual|deepStrictEqual|equal|deepEqual)\s*\()",
+        r"(?:\.(?:toBe|toEqual|toStrictEqual|toHaveLength|toContain|toMatch|toThrow|toHaveBeenCalledWith|toBeCloseTo)\s*\("
+        r"|\bassert\.(?:strictEqual|notStrictEqual|deepStrictEqual|notDeepStrictEqual|partialDeepStrictEqual|equal|notEqual|deepEqual|notDeepEqual|throws|doesNotThrow|rejects|doesNotReject|match|doesNotMatch)\s*\()",
     ),
     "go": re.compile(
         r"(?:\b(?:require|assert)\.(?:Equal|NotEqual|NoError|Error|Contains|Len|Exactly)\s*\()",
@@ -199,7 +214,7 @@ STRICT_ASSERTION_PATTERNS: dict[str, re.Pattern[str]] = {
 
 TEST_DEF_PATTERNS: dict[str, re.Pattern[str]] = {
     "py": re.compile(r"^\s*(?:async\s+)?def\s+test_\w+\s*\("),
-    "js": re.compile(r"^\s*(?:test|it)\s*\("),
+    "js": re.compile(r"(?:^|[;{])\s*(?:await\s+)?(?:(?:\bt\.)?test|it)\s*\("),
     "go": re.compile(r"^\s*func\s+Test\w*\s*\("),
     "java": re.compile(r"^\s*@Test\b"),
     "rs": re.compile(r"^\s*#\[(?:tokio::|async_std::)?test\b"),
@@ -328,24 +343,162 @@ def _extract_tolerance_bounds(text: str, is_hash_comment: bool) -> tuple[float, 
     return max_tol, min_digits
 
 
-def check_payload(payload: dict[str, Any]) -> str | None:
-    tool_name = str(payload.get("tool_name") or "")
-    tool_input = payload.get("tool_input")
-    if not isinstance(tool_input, dict):
-        return None
+_READONLY_BASH_CMDS = frozenset(
+    {
+        "ls",
+        "dir",
+        "cat",
+        "head",
+        "tail",
+        "pwd",
+        "echo",
+        "printf",
+        "which",
+        "where",
+        "whoami",
+        "uname",
+        "wc",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "sort",
+        "uniq",
+        "cut",
+        "tr",
+        "diff",
+        "stat",
+        "file",
+        "du",
+        "df",
+        "tree",
+        "env",
+        "printenv",
+        "type",
+        "realpath",
+        "dirname",
+        "basename",
+    }
+)
+_READONLY_GIT_SUBCMDS = frozenset(
+    {
+        "status",
+        "diff",
+        "log",
+        "show",
+        "rev-parse",
+        "ls-files",
+        "ls-tree",
+        "blame",
+        "shortlog",
+        "describe",
+    }
+)
+_SHELL_MUTATION_RE = re.compile(r"(?:>>?|\n|;|&&|\|\||`|\$\()")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_MAX_UNTRACKED_BYTES = 1024 * 1024
 
-    file_path = tool_input.get("file_path") or tool_input.get("path") or ""
-    if not isinstance(file_path, str):
-        return None
 
-    kind = classify_file(file_path)
-    if kind is None:
-        return None
+def _is_readonly_bash_command(command: str) -> bool:
+    """Return True if a shell command is unmistakably read-only (no redirects, writes, or mutation)."""
+    if not command or not command.strip():
+        return True
+    if _SHELL_MUTATION_RE.search(command):
+        return False
+    segments = command.split("|")
+    for seg in segments:
+        seg = seg.strip()
+        if not seg:
+            return False
+        try:
+            tokens = shlex.split(seg)
+        except ValueError:
+            return False
+        idx = 0
+        while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
+            idx += 1
+        if idx >= len(tokens):
+            return False
+        cmd = Path(tokens[idx]).name.lower()
+        if cmd == "git":
+            sub_idx = idx + 1
+            while sub_idx < len(tokens):
+                tok = tokens[sub_idx]
+                if tok in {"-C", "-c", "--git-dir", "--work-tree"}:
+                    sub_idx += 2
+                    continue
+                if tok.startswith("-"):
+                    sub_idx += 1
+                    continue
+                break
+            if sub_idx >= len(tokens) or tokens[sub_idx] not in _READONLY_GIT_SUBCMDS:
+                return False
+        elif cmd not in _READONLY_BASH_CMDS:
+            return False
+    return True
 
-    pairs = _extract_edit_pairs(tool_name, tool_input)
-    if not pairs:
-        return None
 
+def _parse_git_status_z(raw: str) -> list[tuple[str, str, str | None]]:
+    """Parse `git status --porcelain=v1 -z` into (xy, path, orig_path) tuples."""
+    entries: list[tuple[str, str, str | None]] = []
+    tokens = raw.split("\0")
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        idx += 1
+        if len(tok) < 4:
+            continue
+        xy = tok[:2]
+        path = tok[3:]
+        orig: str | None = None
+        if xy[0] in {"R", "C"} or xy[1] in {"R", "C"}:
+            if idx < len(tokens):
+                orig = tokens[idx]
+                idx += 1
+        entries.append((xy, path, orig))
+    return entries
+
+
+def _parse_unified_diff(diff_text: str) -> dict[str, tuple[str, str]]:
+    """Extract per-file (old_lines_text, new_lines_text) from `git diff --unified=0`."""
+    per_file: dict[str, tuple[list[str], list[str]]] = {}
+    current_path: str | None = None
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            current_path = None
+            continue
+        if line.startswith("+++ "):
+            target = line[4:].strip()
+            if target == "/dev/null":
+                current_path = None
+            else:
+                if target.startswith("b/"):
+                    target = target[2:]
+                if len(target) >= 2 and target[0] == '"' and target[-1] == '"':
+                    target = target[1:-1]
+                current_path = target
+                per_file.setdefault(current_path, ([], []))
+            continue
+        if line.startswith("--- ") or line.startswith("@@ "):
+            continue
+        if current_path is None:
+            continue
+        if line.startswith("+"):
+            per_file[current_path][1].append(line[1:])
+        elif line.startswith("-"):
+            per_file[current_path][0].append(line[1:])
+    return {
+        path: ("\n".join(olds), "\n".join(news))
+        for path, (olds, news) in per_file.items()
+    }
+
+
+def _analyze_file_edits(
+    file_path: str,
+    kind: str,
+    pairs: list[tuple[str, str]],
+) -> list[str]:
+    """Run all Rule #2 anti-cheat rules on edit pairs for a single classified file."""
     is_hash = file_path.lower().endswith((".py", ".yml", ".yaml", ".toml", ".ini", ".cfg"))
     hits: list[str] = []
 
@@ -425,6 +578,202 @@ def check_payload(payload: dict[str, Any]) -> str | None:
                     if pattern.search(code):
                         add_hit(label)
 
+    return hits
+
+
+def _check_bash_payload(
+    payload: dict[str, Any],
+    tool_input: dict[str, Any],
+) -> str | None:
+    """Inspect git working tree after a non-read-only Bash command for Rule #2 violations."""
+    command = tool_input.get("command") or ""
+    if not isinstance(command, str) or _is_readonly_bash_command(command):
+        return None
+
+    raw_cwd = payload.get("cwd") or tool_input.get("cwd") or os.getcwd()
+    if not isinstance(raw_cwd, str) or not raw_cwd:
+        raw_cwd = os.getcwd()
+    work_dir = Path(raw_cwd)
+    if not work_dir.is_dir():
+        return None
+
+    try:
+        top_proc = subprocess.run(
+            ["git", "-C", str(work_dir), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+    if top_proc.returncode != 0 or not top_proc.stdout.strip():
+        return None
+    repo_root = Path(top_proc.stdout.strip())
+
+    try:
+        status_proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=5,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+    if status_proc.returncode != 0 or not status_proc.stdout:
+        return None
+
+    entries = _parse_git_status_z(status_proc.stdout)
+    file_hits: list[tuple[str, list[str]]] = []
+    modified_paths: list[str] = []
+    untracked_files: list[tuple[str, str]] = []
+
+    for xy, rel_path, orig_path in entries:
+        kind = classify_file(rel_path)
+        if "D" in xy:
+            if kind == "test":
+                file_hits.append((rel_path, ["deleted test file"]))
+            continue
+        if orig_path and classify_file(orig_path) == "test" and kind != "test":
+            file_hits.append((orig_path, ["deleted test file"]))
+        if kind is None:
+            continue
+        if xy == "??":
+            untracked_files.append((rel_path, kind))
+        else:
+            modified_paths.append(rel_path)
+
+    if not file_hits and not modified_paths and not untracked_files:
+        return None
+
+    if modified_paths:
+        diff_text = ""
+        try:
+            diff_proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo_root),
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "HEAD",
+                    "--unified=0",
+                    "--",
+                    *modified_paths,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                timeout=10,
+            )
+            if diff_proc.returncode == 0:
+                diff_text = diff_proc.stdout
+            else:
+                # Fallback for repos without an initial commit (unborn HEAD)
+                chunks: list[str] = []
+                for extra in (["--cached"], []):
+                    p = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(repo_root),
+                            "-c",
+                            "core.quotepath=false",
+                            "diff",
+                            *extra,
+                            "--unified=0",
+                            "--",
+                            *modified_paths,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="ignore",
+                        timeout=10,
+                    )
+                    if p.returncode == 0 and p.stdout:
+                        chunks.append(p.stdout)
+                diff_text = "\n".join(chunks)
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            diff_text = ""
+
+        for rel_path, (old_s, new_s) in _parse_unified_diff(diff_text).items():
+            kind = classify_file(rel_path)
+            if kind is None:
+                continue
+            hits = _analyze_file_edits(rel_path, kind, [(old_s, new_s)])
+            if hits:
+                file_hits.append((rel_path, hits))
+
+    for rel_path, kind in untracked_files:
+        fpath = repo_root / rel_path
+        try:
+            if not fpath.is_file() or fpath.stat().st_size > _MAX_UNTRACKED_BYTES:
+                continue
+            content = fpath.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        hits = _analyze_file_edits(rel_path, kind, [("", content)])
+        if hits:
+            file_hits.append((rel_path, hits))
+
+    if not file_hits:
+        return None
+
+    if len(file_hits) == 1:
+        fp, hits = file_hits[0]
+        display = Path(fp.replace("\\", "/")).name
+        joined = ", ".join(f"`{h}`" for h in hits)
+        return (
+            f"greenlight Rule #2: {display} introduced {joined} — keep 0 deleted/weakened "
+            "assertions, 0 early returns, 0 loosened tolerances, 0 skips/.only/exclusions, "
+            "0 masked/disabled CI tests, 0 inflated retries, and 0 fixed sleeps."
+        )
+
+    details = "; ".join(
+        f"{Path(fp.replace(chr(92), '/')).name} ({', '.join(f'`{h}`' for h in hits)})"
+        for fp, hits in file_hits
+    )
+    return (
+        f"greenlight Rule #2 (via Bash): {details} — keep 0 deleted/weakened "
+        "assertions, 0 early returns, 0 loosened tolerances, 0 skips/.only/exclusions, "
+        "0 masked/disabled CI tests, 0 inflated retries, and 0 fixed sleeps."
+    )
+
+
+def check_payload(payload: dict[str, Any]) -> str | None:
+    tool_name = str(payload.get("tool_name") or "")
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+
+    if tool_name == "Bash":
+        return _check_bash_payload(payload, tool_input)
+
+    file_path = tool_input.get("file_path") or tool_input.get("path") or ""
+    if not isinstance(file_path, str):
+        return None
+
+    kind = classify_file(file_path)
+    if kind is None:
+        return None
+
+    pairs = _extract_edit_pairs(tool_name, tool_input)
+    if not pairs:
+        return None
+
+    hits = _analyze_file_edits(file_path, kind, pairs)
     if not hits:
         return None
 

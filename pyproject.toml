@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "greenlight-ci"
-version = "2.4.0"
+version = "2.5.0"
 description = "Zero-dependency CI bottleneck auditor, live GitHub Actions critical-path telemetry, static test-suite speed auditor, and Rule #2 test integrity gate."
 readme = "README.md"
 requires-python = ">=3.10"

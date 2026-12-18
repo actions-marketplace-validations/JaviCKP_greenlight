@@ -47,9 +47,13 @@ import guardrail_hook  # noqa: E402
 IGNORE_DIRS = audit_tests.IGNORE_DIRS
 MAX_READ_BYTES = 1024 * 1024
 
-_JS_ONLY_RE = re.compile(r"\b(?:(?:it|test|describe|context|specify)\.only|fit|fdescribe)\s*\(")
+_JS_ONLY_RE = re.compile(
+    r"\b(?:(?:it|test|describe|context|specify)\.only|fit|fdescribe)\s*\("
+    r"|\{[^{}\n]*\bonly\s*:\s*true\b"
+)
 _JS_SKIP_RE = re.compile(
-    r"\b(?:(?:test|it|describe)\.skip|test\.(?:fixme|fail)|xit|xtest|xdescribe)\s*\("
+    r"\b(?:(?:test|it|describe)\.(?:skip|todo)|t\.(?:skip|todo)|test\.(?:fixme|fail)|xit|xtest|xdescribe)\s*\("
+    r"|\{[^{}\n]*\b(?:skip|todo)\s*:\s*(?:true\b|['\"`][^'\"`\n]+['\"`])"
 )
 _GO_SKIP_RE = re.compile(r"\bt\.Skip(?:f|Now)?\s*\(")
 _JAVA_SKIP_RE = re.compile(r"@(?:Disabled|Ignore)\b")
@@ -218,8 +222,7 @@ def _count_non_python_test_metrics(lang: str, text: str) -> dict[str, Any]:
     for line in cleaned.splitlines():
         if not line.strip():
             continue
-        if test_re.search(line):
-            tests += 1
+        tests += len(test_re.findall(line))
         assertions += len(assert_re.findall(line))
         strict_assertions += len(strict_re.findall(line))
         if _BARE_RETURN_RE.match(line):
@@ -560,7 +563,7 @@ def compare_inventories(before: dict[str, Any], after: dict[str, Any]) -> dict[s
                 "delta": -strict_drop,
                 "message": (
                     f"Strict comparison/equality assertions dropped from {bt.get('strict_assertions', 0)} "
-                    f"to {at.get('strict_assertions', 0)} (e.g. `assert x == 42` -> `assert x` or `.toBe()` -> `.toBeTruthy()`)."
+                    f"to {at.get('strict_assertions', 0)} (e.g. `assert x == 42` -> `assert x`, `.toBe()` -> `.toBeTruthy()`, or `assert.strictEqual()` -> `assert.ok()`)."
                 ),
             }
         )
@@ -581,7 +584,7 @@ def compare_inventories(before: dict[str, Any], after: dict[str, Any]) -> dict[s
                 "before": bt["skips"],
                 "after": at["skips"],
                 "delta": at["skips"] - bt["skips"],
-                "message": f"New skipped/xfailed/disabled/ignored tests introduced ({bt['skips']} -> {at['skips']}).",
+                "message": f"New skipped/todo/xfailed/disabled/ignored tests introduced ({bt['skips']} -> {at['skips']}).",
             }
         )
     if at["only"] > bt["only"]:
@@ -591,7 +594,7 @@ def compare_inventories(before: dict[str, Any], after: dict[str, Any]) -> dict[s
                 "before": bt["only"],
                 "after": at["only"],
                 "delta": at["only"] - bt["only"],
-                "message": f"New `.only`/`fit`/`fdescribe` focus filter introduced ({bt['only']} -> {at['only']}).",
+                "message": f"New `.only`/`{{ only: true }}`/`fit`/`fdescribe` focus filter introduced ({bt['only']} -> {at['only']}).",
             }
         )
     if at["masked_ci"] > bt["masked_ci"]:

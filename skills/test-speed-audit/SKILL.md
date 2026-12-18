@@ -3,7 +3,7 @@ name: test-speed-audit
 description: >-
   Run a complete 5-layer diagnostic sweep and accelerate slow or flaky test
   suites across Python (pytest/Django/FastAPI/PostgreSQL/DuckDB/SQLite),
-  TypeScript/JS (Vitest 3-4/Bun/React/Next.js), Playwright E2E, Go (go test),
+  TypeScript/JS (Vitest 3-4/Bun/Node `node --test`/React/Next.js), Playwright E2E, Go (go test),
   and Rust (cargo-nextest) by 2x-10x without weakening assertions, security
   invariants, or isolation. Emits ONE complete Master Plan upfront before edits.
 ---
@@ -43,6 +43,7 @@ python <plugin_root>/scripts/greenlight.py .
 | :--- | :--- | :--- | :--- |
 | **Python / pytest** | `pytest --durations=25 --durations-min=0.5` | `python -m cProfile -s cumtime -m pytest -n0 <slow_file>` | `pytest --testmon` |
 | **TS / JS (Vitest / Bun)** | `vitest run --reporter=verbose` | `vitest run --cpu-prof` / inspect `vi.mock` & barrels | `vitest run --changed=origin/main` / `turbo run test --affected` / `nx affected -t test` |
+| **Node (`node --test`)** | `node --test --test-reporter=spec` | `node --cpu-prof --test <slow_file>` / `--test-concurrency` | `node --test <changed_files>` + duration-balanced sharding |
 | **Playwright E2E** | `playwright test --reporter=list` or `pytest -m web --durations=20` | `--trace=on` / inspect browser launches, worker slots, sleeps | `playwright test --only-changed=origin/main` |
 | **Go (`go test`)** | `gotestsum --format testname -- -v ./...` or `go test -json ./...` | `go test -cpuprofile=cpu.out -memprofile=mem.out ./pkg/...` | `go test ./...` (drop `-count=1` to keep `GOCACHE`) |
 | **Rust (`cargo-nextest`)** | `cargo nextest run --status-level=slow` | `cargo build --tests --timings` | `cargo nextest run -E 'rdeps(package(<crate>))'` |
@@ -108,6 +109,7 @@ Never declare completion until all five checks pass and are reported:
 3. **Parallel & Order-Independence Proof:**
    - Python: `pytest -n auto` green **2×** + 0 orphan processes; shared-DB DDL tests roll back cleanly and full-flush fallbacks clear ORM caches.
    - TS/JS: `vitest run --sequence.shuffle.files` green **2× consecutively** whenever `isolate: false` is used.
+   - Node (`node --test`): tune `--test-concurrency`, use duration-balanced sharding across CI matrices, and enforce `verify_integrity.py` as a CI gate.
    - Go: `gotestsum -- -race -shuffle=on ./...` green without `-count=1`.
    - Rust: `cargo nextest run` green across all workspace targets with 0 leaked subprocesses.
 4. **Determinism / Fidelity Parity:** For E2E replays, PDF/report renders, or fixture generators, confirm canonical SHA-256 hashes match baseline.

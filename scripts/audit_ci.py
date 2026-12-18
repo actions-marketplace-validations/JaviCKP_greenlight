@@ -2403,7 +2403,13 @@ def audit_dockerfile(rel_path: str, text: str, *, has_dockerignore: bool) -> lis
                         line=lineno,
                         job="(dockerfile)",
                         message="Dependency install `RUN` layer lacks a BuildKit `--mount=type=cache` mount.",
-                        fix="Add `RUN --mount=type=cache,target=/root/.cache/uv` (or `/root/.cache/pip`, `/root/.local/share/pnpm/store`, `/go/pkg/mod`, `/var/cache/apt`) for fast incremental Docker builds.",
+                        fix=(
+                            "Add a service-scoped BuildKit cache mount such as "
+                            "`RUN --mount=type=cache,id=<service>-<pkg>,target=/root/.cache/uv` "
+                            "(or `/root/.cache/pip`, `/root/.local/share/pnpm/store`, `/go/pkg/mod`, `/var/cache/apt`) "
+                            "for fast incremental Docker builds. Note: many PaaS and multi-service deploy environments "
+                            "require unique per-service `id=` values to avoid cross-service cache collisions or rejected mounts."
+                        ),
                     )
                 )
 

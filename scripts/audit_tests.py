@@ -54,7 +54,10 @@ IGNORE_DIRS = frozenset(
 
 MAX_READ_BYTES = 1024 * 1024
 
-JS_TS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:[cm]?[tj]sx?)$", re.I)
+JS_TS_TEST_RE = re.compile(
+    r"(?:(?:\.(?:test|spec)|[-_]test)\.(?:[cm]?[tj]sx?)$|^test(?:[-_].+)?\.(?:[cm]?[tj]sx?)$)",
+    re.I,
+)
 PY_TEST_RE = re.compile(r"^(?:test_.+\.py|.+_test\.py|conftest\.py)$")
 GO_TEST_RE = re.compile(r"^.+_test\.go$")
 JAVA_TEST_RE = re.compile(r"^.+Test\.java$")
@@ -80,10 +83,18 @@ VITEST_BROWSER_ENABLED_RE = re.compile(
     r"\bbrowser\s*:\s*\{(?:[^{}]|\{[^{}]*\})*\benabled\s*:\s*true\b",
     re.S,
 )
-JS_SKIP_RE = re.compile(r"\b(?:test|it|describe)\.skip\s*\(")
+JS_SKIP_RE = re.compile(
+    r"\b(?:(?:test|it|describe)\.(?:skip|todo)|t\.(?:skip|todo))\s*\("
+    r"|\{[^{}\n]*\b(?:skip|todo)\s*:\s*(?:true\b|['\"`][^'\"`\n]+['\"`])"
+)
+JS_ONLY_RE = re.compile(
+    r"\b(?:(?:test|it|describe)\.only|fit|fdescribe)\s*\("
+    r"|\{[^{}\n]*\bonly\s*:\s*true\b"
+)
 JS_BRITTLE_COUNT_RE = re.compile(
     r"\bexpect\s*\(\s*([^)\n]+?)\.length\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*(\d+)\s*\)"
     r"|\bexpect\s*\(\s*([^)\n]+?)\s*\)\s*\.\s*toHaveLength\s*\(\s*(\d+)\s*\)"
+    r"|\bassert\.(?:strictEqual|equal)\s*\(\s*([^,\n]+?)\.length\s*,\s*(\d+)\s*\)"
 )
 
 GO_PARALLEL_RE = re.compile(r"\bt\.Parallel\s*\(")
@@ -641,8 +652,12 @@ def _audit_js_ts_file(
                 )
             )
         for m in JS_BRITTLE_COUNT_RE.finditer(line):
-            expr = m.group(1) if m.group(1) is not None else m.group(3)
-            count = int(m.group(2) if m.group(2) is not None else m.group(4))
+            if m.group(1) is not None:
+                expr, count = m.group(1), int(m.group(2))
+            elif m.group(3) is not None:
+                expr, count = m.group(3), int(m.group(4))
+            else:
+                expr, count = m.group(5), int(m.group(6))
             if count >= 5 and expr and REGISTRY_IDENT_RE.search(expr):
                 findings.append(
                     Finding(
@@ -661,8 +676,19 @@ def _audit_js_ts_file(
                     severity="info",
                     file=rel_path,
                     line=idx,
-                    message="Skipped JS/TS test (`test.skip` / `it.skip` / `describe.skip`).",
-                    fix="Audit whether this skip hides a slow or flaky test instead of fixing the root cause.",
+                    message="Skipped/todo JS/TS test (`test.skip` / `test.todo` / `it.skip` / `it.todo` / `describe.skip` / `describe.todo` / `t.skip` / `t.todo` / `{ skip|todo: true }`).",
+                    fix="Audit whether this skip/todo hides a slow or flaky test instead of fixing the root cause.",
+                )
+            )
+        if JS_ONLY_RE.search(line):
+            findings.append(
+                Finding(
+                    rule="focused-test",
+                    severity="high",
+                    file=rel_path,
+                    line=idx,
+                    message="Focused JS/TS test (`.only` / `{ only: true }`) skips sibling tests in the file.",
+                    fix="Remove `.only` / `{ only: true }` so the full test suite runs in CI.",
                 )
             )
 

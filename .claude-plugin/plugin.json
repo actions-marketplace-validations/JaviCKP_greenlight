@@ -1,6 +1,6 @@
 {
   "name": "greenlight",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "description": "Green CI at light speed: full Agent Plugin with slash commands (/greenlight:audit, /greenlight:ci, /greenlight:brittle), per-workflow live GitHub Actions critical-path telemetry & JUnit durations generator, calibrated GitHub Actions / GitLab CI / Dockerfile / test auditors, Rule #2 anti-cheat guardrail + runner-collection verifier, and 5-layer skills.",
   "author": {
     "name": "JaviCKP",
