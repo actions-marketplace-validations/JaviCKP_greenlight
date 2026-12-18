@@ -1,5 +1,5 @@
 {
-  "description": "Greenlight Rule #2 anti-cheat guardrail: flags deleted assertions/tests, skips/xfails/.only/@Disabled, fixed sleeps, CI || true/continue-on-error masking, and inflated test retries.",
+  "description": "Greenlight Rule #2 anti-cheat guardrail: flags deleted/weakened assertions and tests, snapshot tampering (.snap/.ambr/inline snapshots & jest/vitest -u), skips/xfails/.only/@Disabled, fixed sleeps, CI || true/continue-on-error masking, and inflated test retries.",
   "hooks": {
     "PostToolUse": [
       {

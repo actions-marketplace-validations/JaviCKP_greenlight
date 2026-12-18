@@ -7,13 +7,13 @@
   },
   "metadata": {
     "description": "Green CI at light speed — full Agent Plugin (slash commands, per-workflow live GitHub Actions telemetry, calibrated GitHub Actions / GitLab CI / Dockerfile / test auditors, Rule #2 anti-cheat guardrail + runner-collection verifier, and 5-layer skills).",
-    "version": "2.5.0"
+    "version": "2.6.0"
   },
   "plugins": [
     {
       "name": "greenlight",
       "description": "Slash commands (/greenlight:audit, /greenlight:ci, /greenlight:brittle), per-workflow live CI critical-path telemetry (ci_history.py), calibrated GitHub Actions / GitLab CI / Dockerfile / test auditors, Rule #2 anti-cheat hook + runner-collection verify_integrity.py, and 5-layer acceleration skills.",
-      "version": "2.5.0",
+      "version": "2.6.0",
       "source": "./",
       "homepage": "https://github.com/JaviCKP/greenlight#readme",
       "repository": "https://github.com/JaviCKP/greenlight",

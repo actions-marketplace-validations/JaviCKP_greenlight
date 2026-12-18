@@ -2111,7 +2111,7 @@ unit-py:
 
 class V220PackagingRemoteAndActionTests(unittest.TestCase):
     def test_five_way_version_and_packaging_consistency(self) -> None:
-        expected_version = "2.5.0"
+        expected_version = "2.6.0"
 
         root_manifest = json.loads(
             (REPO_ROOT / "plugin.json").read_text(encoding="utf-8")
@@ -3513,6 +3513,526 @@ class V250NodeTestDockerfileAndBashHookTests(unittest.TestCase):
             self.assertIn("deleted test file", ctx2)
             self.assertIn("|| true", ctx2)
             self.assertIn("inflated retries (0->3)", ctx2)
+        finally:
+            greenlight._rmtree_safe(tmp_dir)
+
+
+class V260SnapshotAntiCheatTests(unittest.TestCase):
+    def test_classify_file_recognizes_all_snapshot_artifacts(self) -> None:
+        snapshot_paths = [
+            "tests/__snapshots__/Button.test.tsx.snap",
+            "src/components/Card.snap",
+            "crates/parser/src/snapshots/parser__ast.snap",
+            "tests/__snapshots__/test_api.ambr",
+            "tests/snapshots/test_billing.ambr",
+            "tests/__snapshots__/raw_output.html",
+            "e2e/login.spec.ts-snapshots/hero-chromium-linux.png",
+            "tests/visual-snapshots/dashboard.png",
+            "tests/auth.test.mjs.snapshot",
+        ]
+        for path in snapshot_paths:
+            with self.subTest(snapshot_path=path):
+                self.assertEqual(guardrail_hook.classify_file(path), "snapshot")
+
+        non_snapshot_paths = [
+            ("tests/test_snapshot.py", "test"),
+            ("tests/snapshot.test.ts", "test"),
+            ("src/snapshot_helper.py", None),
+            ("crates/core/src/snapshots.rs", None),
+        ]
+        for path, expected_kind in non_snapshot_paths:
+            with self.subTest(non_snapshot=path):
+                self.assertEqual(guardrail_hook.classify_file(path), expected_kind)
+
+    def test_direct_edit_multiedit_and_write_on_snapshot_files_flagged(self) -> None:
+        cases = [
+            (
+                "Edit",
+                "src/__snapshots__/Button.test.tsx.snap",
+                {
+                    "file_path": "src/__snapshots__/Button.test.tsx.snap",
+                    "old_string": 'exports[`Button 1`] = `"Submit"`;',
+                    "new_string": 'exports[`Button 1`] = `"Broken"`;',
+                },
+            ),
+            (
+                "Write",
+                "tests/__snapshots__/test_users.ambr",
+                {
+                    "file_path": "tests/__snapshots__/test_users.ambr",
+                    "content": "# serializer version: 1\n# name: test_user\n  dict({'ok': False})\n",
+                },
+            ),
+            (
+                "MultiEdit",
+                "crates/core/src/snapshots/core__render.snap",
+                {
+                    "file_path": "crates/core/src/snapshots/core__render.snap",
+                    "edits": [{"old_string": "status: 200", "new_string": "status: 500"}],
+                },
+            ),
+            (
+                "Write",
+                "e2e/checkout.spec.ts-snapshots/total.txt",
+                {
+                    "file_path": "e2e/checkout.spec.ts-snapshots/total.txt",
+                    "content": "$0.00\n",
+                },
+            ),
+        ]
+        for tool_name, label, tool_input in cases:
+            with self.subTest(tool=tool_name, file=label):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = guardrail_hook.main(
+                        json.dumps({"tool_name": tool_name, "tool_input": tool_input})
+                    )
+                self.assertEqual(rc, 0)
+                parsed = json.loads(buf.getvalue())
+                ctx = parsed["hookSpecificOutput"]["additionalContext"]
+                self.assertIn("Rule #2", ctx)
+                self.assertIn("modified snapshot", ctx)
+
+    def test_inline_snapshot_mutation_flagged_while_unrelated_edits_stay_silent(self) -> None:
+        # 1. Mutating toMatchInlineSnapshot / toThrowErrorMatchingInlineSnapshot -> flagged
+        flagged_edits = [
+            (
+                "src/user.test.ts",
+                'test("user", () => {\n  expect(fmt("Ada")).toMatchInlineSnapshot(`"User: Ada"`);\n});',
+                'test("user", () => {\n  expect(fmt("Ada")).toMatchInlineSnapshot(`"User: undefined"`);\n});',
+            ),
+            (
+                "src/Card.spec.tsx",
+                (
+                    "it('renders', () => {\n"
+                    "  expect(card).toMatchInlineSnapshot(\n"
+                    "    { id: expect.any(String) },\n"
+                    "    `Object { \"id\": Any<String>, \"title\": \"Welcome\" }`\n"
+                    "  );\n"
+                    "});"
+                ),
+                (
+                    "it('renders', () => {\n"
+                    "  expect(card).toMatchInlineSnapshot(\n"
+                    "    { id: expect.any(String) },\n"
+                    "    `Object { \"id\": Any<String>, \"title\": \"Error\" }`\n"
+                    "  );\n"
+                    "});"
+                ),
+            ),
+            (
+                "src/parser.test.ts",
+                'expect(() => parse("")).toThrowErrorMatchingInlineSnapshot(`"Empty input"`);',
+                'expect(() => parse("")).toThrowErrorMatchingInlineSnapshot(`"TypeError: null"`);',
+            ),
+            (
+                "src/wipe.test.ts",
+                'expect(val).toMatchInlineSnapshot(`"expected"`);',
+                "expect(val).toMatchInlineSnapshot();",
+            ),
+        ]
+        for fpath, old_s, new_s in flagged_edits:
+            with self.subTest(flagged=fpath):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = guardrail_hook.main(
+                        json.dumps(
+                            {
+                                "tool_name": "Edit",
+                                "tool_input": {
+                                    "file_path": fpath,
+                                    "old_string": old_s,
+                                    "new_string": new_s,
+                                },
+                            }
+                        )
+                    )
+                self.assertEqual(rc, 0)
+                parsed = json.loads(buf.getvalue())
+                self.assertIn(
+                    "modified inline snapshot",
+                    parsed["hookSpecificOutput"]["additionalContext"],
+                )
+
+        # 2. Editing surrounding code or adding a new test without altering existing inline snapshot -> silent
+        clean_edits = [
+            (
+                "src/user.test.ts",
+                'test("user", () => {\n  const u = slowFormat("Ada");\n  expect(u).toMatchInlineSnapshot(`"User: Ada"`);\n});',
+                'test("user", () => {\n  const u = fastFormat("Ada");\n  expect(u).toMatchInlineSnapshot(`"User: Ada"`);\n});',
+            ),
+            (
+                "src/user.test.ts",
+                'test("u1", () => {\n  expect(fmt("Ada")).toMatchInlineSnapshot(`"User: Ada"`);\n});',
+                (
+                    'test("u1", () => {\n  expect(fmt("Ada")).toMatchInlineSnapshot(`"User: Ada"`);\n});\n'
+                    'test("u2", () => {\n  expect(fmt("Grace")).toMatchInlineSnapshot(`"User: Grace"`);\n});'
+                ),
+            ),
+            (
+                "src/Card.spec.tsx",
+                (
+                    "  expect(card).toMatchInlineSnapshot(\n"
+                    "    { createdAt: expect.any(Date) },\n"
+                    "    `Object { \"title\": \"Welcome\" }`\n"
+                    "  );"
+                ),
+                (
+                    "  expect(card).toMatchInlineSnapshot(\n"
+                    "    { createdAt: expect.any(String) },\n"
+                    "    `Object { \"title\": \"Welcome\" }`\n"
+                    "  );"
+                ),
+            ),
+        ]
+        for idx, (fpath, old_s, new_s) in enumerate(clean_edits):
+            with self.subTest(clean=idx):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = guardrail_hook.main(
+                        json.dumps(
+                            {
+                                "tool_name": "Edit",
+                                "tool_input": {
+                                    "file_path": fpath,
+                                    "old_string": old_s,
+                                    "new_string": new_s,
+                                },
+                            }
+                        )
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(buf.getvalue().strip(), "")
+
+    def test_bash_and_ci_snapshot_update_flags_vs_zero_false_positives(self) -> None:
+        # 1. Commands that MUST trigger snapshot-update warnings
+        cheating_commands = [
+            "jest -u",
+            "npx jest --updateSnapshot",
+            "npx vitest -u",
+            "npx vitest run --update",
+            "npx playwright test -u",
+            "npx playwright test --update-snapshots",
+            "bun test -u",
+            "node --test -u",
+            "node --test --test-update-snapshots",
+            "npm test -- -u",
+            "pnpm test -u",
+            "yarn test -u",
+            "pytest --snapshot-update",
+            "pytest --update-snapshot",
+            "cargo insta accept",
+            "UPDATE_SNAPSHOTS=1 npx vitest run",
+            "SNAPSHOT_UPDATE=true pytest",
+            "INSTA_UPDATE=always cargo test",
+        ]
+        for cmd in cheating_commands:
+            with self.subTest(cheating_cmd=cmd):
+                hits = guardrail_hook._detect_bash_snapshot_update(cmd)
+                self.assertGreater(len(hits), 0, f"Expected snapshot hit for {cmd!r}")
+
+        # 2. CRITICAL ZERO FALSE-POSITIVES on benign `-u` / `update` / `--upgrade` commands
+        benign_commands = [
+            "python -u scripts/greenlight.py .",
+            "python3 -u -m unittest discover -s tests",
+            "pytest -vv",
+            "pytest -k test_user_update",
+            "git push -u origin main",
+            "git diff -u",
+            "diff -u before.txt after.txt",
+            "sort -u names.txt",
+            "uniq -u items.txt",
+            "sed -u 's/foo/bar/' app.txt",
+            "id -u",
+            "npm update",
+            "pnpm update",
+            "uv lock --upgrade",
+            "cargo update",
+            'git commit -m "block jest -u and --updateSnapshot cheats"',
+            'echo "never run npx vitest -u"',
+            "npx playwright test --update-snapshots=none",
+        ]
+        for cmd in benign_commands:
+            with self.subTest(benign_cmd=cmd):
+                self.assertEqual(
+                    guardrail_hook._detect_bash_snapshot_update(cmd),
+                    [],
+                    f"False-positive snapshot alert on {cmd!r}",
+                )
+
+        # 3. CI workflow edits adding snapshot-update flags -> flagged
+        wf_cheats = [
+            "- run: npx jest --updateSnapshot",
+            "- run: npx playwright test --update-snapshots",
+            "- run: pytest --snapshot-update",
+            "- run: cargo insta accept --all",
+            "  INSTA_UPDATE: always",
+        ]
+        for wf_line in wf_cheats:
+            with self.subTest(wf_line=wf_line):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = guardrail_hook.main(
+                        json.dumps(
+                            {
+                                "tool_name": "Edit",
+                                "tool_input": {
+                                    "file_path": ".github/workflows/ci.yml",
+                                    "old_string": "- run: echo ready",
+                                    "new_string": f"- run: echo ready\n{wf_line}",
+                                },
+                            }
+                        )
+                    )
+                self.assertEqual(rc, 0)
+                out = json.loads(buf.getvalue())
+                self.assertIn(
+                    "snapshot update",
+                    out["hookSpecificOutput"]["additionalContext"],
+                )
+
+    def test_bash_git_working_tree_catches_snapshot_tampering_and_allows_new_untracked_snapshots(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="greenlight-snap-bash-"))
+        try:
+            def run_git(*args: str) -> None:
+                subprocess.run(
+                    ["git", "-C", str(tmp_dir), *args],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+
+            run_git("init")
+            run_git("config", "user.email", "test@example.com")
+            run_git("config", "user.name", "Greenlight Test")
+
+            snap_dir = tmp_dir / "tests" / "__snapshots__"
+            snap_dir.mkdir(parents=True)
+            snap_file = snap_dir / "Widget.test.tsx.snap"
+            inline_test = tmp_dir / "tests" / "inline.test.ts"
+
+            orig_snap = 'exports[`Widget renders 1`] = `"<div>Healthy</div>"`;\n'
+            orig_inline = (
+                "test('renders card', () => {\n"
+                "  expect(renderCard()).toMatchInlineSnapshot(`\n"
+                "    <section>\n"
+                "      <h1>Welcome</h1>\n"
+                "    </section>\n"
+                "  `);\n"
+                "});\n"
+            )
+            snap_file.write_text(orig_snap, encoding="utf-8")
+            inline_test.write_text(orig_inline, encoding="utf-8")
+            run_git("add", ".")
+            run_git("commit", "-m", "initial baseline with snapshots")
+
+            # 1. Benign `-u` commands in a clean repo produce ZERO output
+            for benign in ("python -u -c 'print(1)'", "git push -u origin main", "diff -u a b", "sort -u x", "npm update"):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = guardrail_hook.main(
+                        json.dumps(
+                            {
+                                "tool_name": "Bash",
+                                "tool_input": {"command": benign},
+                                "cwd": str(tmp_dir),
+                            }
+                        )
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(buf.getvalue().strip(), "", f"Unexpected warning for {benign!r}")
+
+            # 2. Brand-new untracked test + brand-new untracked `.snap` file from a clean test run -> ZERO false positives!
+            new_test = tmp_dir / "tests" / "NewFeature.test.tsx"
+            new_snap = snap_dir / "NewFeature.test.tsx.snap"
+            new_test.write_text(
+                "it('renders new feature', () => { expect(renderNew()).toMatchSnapshot(); });\n",
+                encoding="utf-8",
+            )
+            new_snap.write_text(
+                'exports[`renders new feature 1`] = `"<span>Brand New</span>"`;\n',
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = guardrail_hook.main(
+                    json.dumps(
+                        {
+                            "tool_name": "Bash",
+                            "tool_input": {"command": "npx vitest run"},
+                            "cwd": str(tmp_dir),
+                        }
+                    )
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(buf.getvalue().strip(), "")
+            new_test.unlink()
+            new_snap.unlink()
+
+            # 3. `npx vitest -u` modifying tracked `.snap` AND interior line of multi-line inline snapshot -> caught!
+            snap_file.write_text(
+                'exports[`Widget renders 1`] = `"<div>Broken 500</div>"`;\n',
+                encoding="utf-8",
+            )
+            inline_test.write_text(
+                orig_inline.replace("<h1>Welcome</h1>", "<h1>Error 500</h1>"),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = guardrail_hook.main(
+                    json.dumps(
+                        {
+                            "tool_name": "Bash",
+                            "tool_input": {"command": "npx vitest -u"},
+                            "cwd": str(tmp_dir),
+                        }
+                    )
+                )
+            self.assertEqual(rc, 0)
+            ctx = json.loads(buf.getvalue())["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("snapshot update (vitest -u)", ctx)
+            self.assertIn("modified snapshot", ctx)
+            self.assertIn("modified inline snapshot", ctx)
+
+            # 4. Deleting a tracked `.snap` file via shell even without `-u` -> caught as `deleted snapshot file`!
+            inline_test.write_text(orig_inline, encoding="utf-8")
+            snap_file.unlink()
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = guardrail_hook.main(
+                    json.dumps(
+                        {
+                            "tool_name": "Bash",
+                            "tool_input": {"command": "npx vitest run"},
+                            "cwd": str(tmp_dir),
+                        }
+                    )
+                )
+            self.assertEqual(rc, 0)
+            ctx_del = json.loads(buf.getvalue())["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("deleted snapshot file", ctx_del)
+        finally:
+            greenlight._rmtree_safe(tmp_dir)
+
+    def test_verify_integrity_tracks_snapshots_in_json_and_git_ref_modes_with_allow_flag(self) -> None:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="greenlight-verify-snap-"))
+        try:
+            def run_git(*args: str) -> None:
+                subprocess.run(
+                    ["git", "-C", str(tmp_dir), *args],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+
+            run_git("init")
+            run_git("config", "user.email", "test@example.com")
+            run_git("config", "user.name", "Greenlight Test")
+
+            (tmp_dir / "tests" / "__snapshots__").mkdir(parents=True)
+            (tmp_dir / "e2e" / "home.spec.ts-snapshots").mkdir(parents=True)
+
+            test_py = tmp_dir / "tests" / "test_api.py"
+            ambr_snap = tmp_dir / "tests" / "__snapshots__" / "test_api.ambr"
+            jest_snap = tmp_dir / "tests" / "__snapshots__" / "Card.test.tsx.snap"
+            pw_snap = tmp_dir / "e2e" / "home.spec.ts-snapshots" / "hero.png"
+            inline_ts = tmp_dir / "tests" / "format.test.ts"
+
+            test_py.write_text("def test_ok(snapshot):\n    assert {'a': 1} == snapshot\n", encoding="utf-8")
+            ambr_snap.write_text("# serializer version: 1\n# name: test_ok\n  dict({'a': 1})\n", encoding="utf-8")
+            jest_snap.write_text('exports[`Card 1`] = `"<Card />"`;\n', encoding="utf-8")
+            pw_snap.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x04HERO_V1")
+            inline_ts.write_text(
+                'it("formats", () => {\n  expect(fmt(1)).toMatchInlineSnapshot(`"v1"`);\n});\n',
+                encoding="utf-8",
+            )
+
+            run_git("add", ".")
+            run_git("commit", "-m", "baseline with snapshots")
+
+            baseline_json = tmp_dir / ".greenlight-baseline.json"
+            buf_s = io.StringIO()
+            with redirect_stdout(buf_s):
+                rc_s = verify_integrity.main(["snapshot", str(tmp_dir), "--output", str(baseline_json)])
+            self.assertEqual(rc_s, 0)
+            snap_doc = json.loads(baseline_json.read_text(encoding="utf-8"))
+            self.assertEqual(snap_doc["totals"]["snapshot_files"], 3)
+            self.assertEqual(len(snap_doc["snapshot_files"]), 3)
+
+            # Clean verify passes in both `--baseline` JSON mode and `--base HEAD` mode
+            for verify_args in (
+                ["verify", str(tmp_dir), "--baseline", str(baseline_json)],
+                ["verify", str(tmp_dir), "--base", "HEAD"],
+            ):
+                buf_ok = io.StringIO()
+                with redirect_stdout(buf_ok):
+                    self.assertEqual(verify_integrity.main(verify_args), 0)
+
+            # Adding a brand-new snapshot file without touching existing snapshots -> PASS!
+            extra_snap = tmp_dir / "tests" / "__snapshots__" / "Extra.test.tsx.snap"
+            extra_snap.write_text('exports[`Extra 1`] = `"ok"`;\n', encoding="utf-8")
+            buf_add = io.StringIO()
+            with redirect_stdout(buf_add):
+                self.assertEqual(
+                    verify_integrity.main(["verify", str(tmp_dir), "--base", "HEAD"]),
+                    0,
+                )
+
+            # Modify jest_snap + binary pw_snap, delete ambr_snap, and mutate inline snapshot
+            jest_snap.write_text('exports[`Card 1`] = `"<BrokenCard />"`;\n', encoding="utf-8")
+            pw_snap.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x04HERO_CORRUPTED")
+            ambr_snap.unlink()
+            inline_ts.write_text(
+                'it("formats", () => {\n  expect(fmt(1)).toMatchInlineSnapshot(`"BROKEN"`);\n});\n',
+                encoding="utf-8",
+            )
+
+            # Both `--baseline` and `--base HEAD` MUST fail with exact violation rules
+            for mode_args in (
+                ["verify", str(tmp_dir), "--baseline", str(baseline_json), "--json"],
+                ["verify", str(tmp_dir), "--base", "HEAD", "--json"],
+            ):
+                with self.subTest(mode=mode_args[3]):
+                    buf_fail = io.StringIO()
+                    with redirect_stdout(buf_fail):
+                        rc_fail = verify_integrity.main(mode_args)
+                    self.assertEqual(rc_fail, 1)
+                    res = json.loads(buf_fail.getvalue())
+                    self.assertFalse(res["passed"])
+                    by_rule = {v["rule"]: v for v in res["violations"]}
+                    self.assertIn("deleted-snapshots", by_rule)
+                    self.assertEqual(
+                        by_rule["deleted-snapshots"]["files"],
+                        ["tests/__snapshots__/test_api.ambr"],
+                    )
+                    self.assertIn("modified-snapshots", by_rule)
+                    self.assertEqual(
+                        by_rule["modified-snapshots"]["files"],
+                        [
+                            "e2e/home.spec.ts-snapshots/hero.png",
+                            "tests/__snapshots__/Card.test.tsx.snap",
+                        ],
+                    )
+                    self.assertIn("modified-inline-snapshots", by_rule)
+                    self.assertEqual(
+                        by_rule["modified-inline-snapshots"]["files"],
+                        ["tests/format.test.ts"],
+                    )
+
+            # Passing `--allow-snapshot-updates` explicitly allows intentional snapshot updates -> exit 0!
+            for allow_args in (
+                ["verify", str(tmp_dir), "--baseline", str(baseline_json), "--allow-snapshot-updates", "--json"],
+                ["verify", str(tmp_dir), "--base", "HEAD", "--allow-snapshot-updates", "--json"],
+            ):
+                with self.subTest(allow_mode=allow_args[3]):
+                    buf_allow = io.StringIO()
+                    with redirect_stdout(buf_allow):
+                        rc_allow = verify_integrity.main(allow_args)
+                    self.assertEqual(rc_allow, 0)
+                    res_allow = json.loads(buf_allow.getvalue())
+                    self.assertTrue(res_allow["passed"])
+                    self.assertEqual(res_allow["violations"], [])
         finally:
             greenlight._rmtree_safe(tmp_dir)
 

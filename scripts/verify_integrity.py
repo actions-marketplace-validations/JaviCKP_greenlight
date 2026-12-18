@@ -9,6 +9,7 @@ Combines TWO complementary checks to guard against shortcuts during optimization
      (catches `-k 'not rls'`, Vitest `exclude: ['**/*']`, `testIgnore`, renamed tests, etc.).
   2. Structural static integrity diff (snapshot/verify OR `--base <git-ref>`):
      Tracks tests, total assertions, strict comparison assertions (`assert x == 42` vs `assert x`),
+     snapshot baselines (`*.snap`, `*.ambr`, `__snapshots__/`, `*-snapshots/`, inline snapshots via SHA-256),
      early `return` inside test functions, numeric tolerances (`1e-6` -> `0.5`, `toBeCloseTo`),
      skips/xfails/@Disabled/#[ignore], `.only` focus filters, CI failure masking/disabling
      (`|| true`, `continue-on-error: true`, `allow_failure: true`, `if: false`, `when: never`),
@@ -20,13 +21,14 @@ not arbitrary semantic bugs inside assertions; always pair with real test execut
 Usage:
     python scripts/verify_integrity.py snapshot [path] [--output .greenlight-baseline.json] [--collect]
     python scripts/verify_integrity.py verify   [path] [--baseline .greenlight-baseline.json] [--collect]
-    python scripts/verify_integrity.py verify   [path] --base HEAD
+    python scripts/verify_integrity.py verify   [path] --base HEAD [--allow-snapshot-updates]
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import os
 import re
@@ -34,6 +36,7 @@ import shlex
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +49,18 @@ import guardrail_hook  # noqa: E402
 
 IGNORE_DIRS = audit_tests.IGNORE_DIRS
 MAX_READ_BYTES = 1024 * 1024
+MAX_SNAPSHOT_BYTES = 10 * 1024 * 1024
+
+
+def _hash_snapshot_bytes(raw_bytes: bytes) -> str:
+    """Compute SHA-256 of a snapshot file, normalizing CRLF on valid UTF-8 text snapshots."""
+    if b"\x00" not in raw_bytes:
+        try:
+            raw_bytes.decode("utf-8")
+            raw_bytes = raw_bytes.replace(b"\r\n", b"\n")
+        except UnicodeDecodeError:
+            pass
+    return hashlib.sha256(raw_bytes).hexdigest()
 
 _JS_ONLY_RE = re.compile(
     r"\b(?:(?:it|test|describe|context|specify)\.only|fit|fdescribe)\s*\("
@@ -237,7 +252,7 @@ def _count_non_python_test_metrics(lang: str, text: str) -> dict[str, Any]:
         elif lang == "rs":
             skips += len(_RUST_SKIP_RE.findall(line))
 
-    return {
+    metrics: dict[str, Any] = {
         "tests": tests,
         "assertions": assertions,
         "strict_assertions": strict_assertions,
@@ -247,6 +262,14 @@ def _count_non_python_test_metrics(lang: str, text: str) -> dict[str, Any]:
         "skips": skips,
         "only": only,
     }
+    if lang == "js":
+        inline_snaps = guardrail_hook._extract_inline_snapshots(text)
+        if inline_snaps:
+            metrics["inline_snapshot_hashes"] = [
+                hashlib.sha256(s.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+                for s in inline_snaps
+            ]
+    return metrics
 
 
 def _count_workflow_metrics(text: str) -> dict[str, int]:
@@ -380,9 +403,12 @@ def _finalize_inventory(
     config_files: dict[str, dict[str, int]],
     elapsed_ms: float,
     runner_collection: dict[str, Any] | None = None,
+    snapshot_files: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    snap_map = dict(sorted((snapshot_files or {}).items()))
     totals = {
         "test_files": len(test_files),
+        "snapshot_files": len(snap_map),
         "tests": sum(m["tests"] for m in test_files.values()),
         "assertions": sum(m["assertions"] for m in test_files.values()),
         "strict_assertions": sum(m["strict_assertions"] for m in test_files.values()),
@@ -404,6 +430,7 @@ def _finalize_inventory(
         "source": source,
         "totals": totals,
         "test_files": dict(sorted(test_files.items())),
+        "snapshot_files": snap_map,
         "workflow_files": dict(sorted(workflow_files.items())),
         "config_files": dict(sorted(config_files.items())),
         "elapsed_ms": round(elapsed_ms, 2),
@@ -422,6 +449,7 @@ def scan_directory(
     started = time.perf_counter()
     root = root.resolve()
     test_files: dict[str, dict[str, Any]] = {}
+    snapshot_files: dict[str, str] = {}
     workflow_files: dict[str, dict[str, int]] = {}
     config_files: dict[str, dict[str, int]] = {}
 
@@ -433,6 +461,14 @@ def scan_directory(
             rel = fpath.relative_to(root).as_posix()
             kind = guardrail_hook.classify_file(rel)
             if kind is None:
+                continue
+            if kind == "snapshot":
+                try:
+                    if fpath.stat().st_size > MAX_SNAPSHOT_BYTES:
+                        continue
+                    snapshot_files[rel] = _hash_snapshot_bytes(fpath.read_bytes())
+                except OSError:
+                    pass
                 continue
             try:
                 if fpath.stat().st_size > MAX_READ_BYTES:
@@ -464,6 +500,7 @@ def scan_directory(
         config_files,
         (time.perf_counter() - started) * 1000.0,
         runner_collection=runner_col,
+        snapshot_files=snapshot_files,
     )
 
 
@@ -486,6 +523,7 @@ def scan_git_ref(root: Path, git_ref: str) -> dict[str, Any]:
         )
 
     test_files: dict[str, dict[str, Any]] = {}
+    snapshot_files: dict[str, str] = {}
     workflow_files: dict[str, dict[str, int]] = {}
     config_files: dict[str, dict[str, int]] = {}
 
@@ -495,7 +533,17 @@ def scan_git_ref(root: Path, git_ref: str) -> dict[str, Any]:
             continue
         if any(part in IGNORE_DIRS for part in Path(rel).parts[:-1]):
             continue
-        if guardrail_hook.classify_file(rel) is None:
+        kind = guardrail_hook.classify_file(rel)
+        if kind is None:
+            continue
+        if kind == "snapshot":
+            show_snap = subprocess.run(
+                ["git", "-C", str(root), "show", f"{git_ref}:{rel}"],
+                capture_output=True,
+                timeout=15,
+            )
+            if show_snap.returncode == 0 and len(show_snap.stdout) <= MAX_SNAPSHOT_BYTES:
+                snapshot_files[rel] = _hash_snapshot_bytes(show_snap.stdout)
             continue
         show_proc = subprocess.run(
             ["git", "-C", str(root), "show", f"{git_ref}:{rel}"],
@@ -524,10 +572,26 @@ def scan_git_ref(root: Path, git_ref: str) -> dict[str, Any]:
         workflow_files,
         config_files,
         (time.perf_counter() - started) * 1000.0,
+        snapshot_files=snapshot_files,
     )
 
 
-def compare_inventories(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+def _extract_snap_sha256(entry: Any) -> str | None:
+    if isinstance(entry, str) and entry:
+        return entry
+    if isinstance(entry, dict):
+        val = entry.get("sha256")
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
+def compare_inventories(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    *,
+    allow_snapshot_updates: bool = False,
+) -> dict[str, Any]:
     bt = before["totals"]
     at = after["totals"]
     violations: list[dict[str, Any]] = []
@@ -664,6 +728,77 @@ def compare_inventories(before: dict[str, Any], after: dict[str, Any]) -> dict[s
             }
         )
 
+    # Snapshot baseline SHA-256 & inline snapshot integrity check
+    if not allow_snapshot_updates:
+        b_snaps = {
+            rel: sha
+            for rel, raw in before.get("snapshot_files", {}).items()
+            if (sha := _extract_snap_sha256(raw)) is not None
+        }
+        a_snaps = {
+            rel: sha
+            for rel, raw in after.get("snapshot_files", {}).items()
+            if (sha := _extract_snap_sha256(raw)) is not None
+        }
+        deleted_snapshots = sorted(rel for rel in b_snaps if rel not in a_snaps)
+        if deleted_snapshots:
+            violations.append(
+                {
+                    "rule": "deleted-snapshots",
+                    "count": len(deleted_snapshots),
+                    "files": deleted_snapshots,
+                    "message": (
+                        f"Deleted {len(deleted_snapshots)} baseline snapshot file(s): "
+                        + ", ".join(deleted_snapshots[:10])
+                        + (" ..." if len(deleted_snapshots) > 10 else "")
+                        + " (pass `--allow-snapshot-updates` if intentional)."
+                    ),
+                }
+            )
+        modified_snapshots = sorted(
+            rel
+            for rel, b_sha in b_snaps.items()
+            if rel in a_snaps and a_snaps[rel] != b_sha
+        )
+        if modified_snapshots:
+            violations.append(
+                {
+                    "rule": "modified-snapshots",
+                    "count": len(modified_snapshots),
+                    "files": modified_snapshots,
+                    "message": (
+                        f"Modified {len(modified_snapshots)} baseline snapshot file(s) (SHA-256 mismatch): "
+                        + ", ".join(modified_snapshots[:10])
+                        + (" ..." if len(modified_snapshots) > 10 else "")
+                        + " (pass `--allow-snapshot-updates` if intentional)."
+                    ),
+                }
+            )
+
+        modified_inline_files: list[str] = []
+        for rel, bm in sorted(before.get("test_files", {}).items()):
+            b_inline = Counter(bm.get("inline_snapshot_hashes", []))
+            if not b_inline:
+                continue
+            am = after.get("test_files", {}).get(rel, {})
+            a_inline = Counter(am.get("inline_snapshot_hashes", []))
+            if b_inline - a_inline:
+                modified_inline_files.append(rel)
+        if modified_inline_files:
+            violations.append(
+                {
+                    "rule": "modified-inline-snapshots",
+                    "count": len(modified_inline_files),
+                    "files": modified_inline_files,
+                    "message": (
+                        f"Modified or removed inline snapshot literal(s) in {len(modified_inline_files)} test file(s): "
+                        + ", ".join(modified_inline_files[:10])
+                        + (" ..." if len(modified_inline_files) > 10 else "")
+                        + " (pass `--allow-snapshot-updates` if intentional)."
+                    ),
+                }
+            )
+
     # Runner-collected test ID comparison (catches ANY hidden exclusion/rename/deselect!)
     missing_collected: list[str] = []
     b_col = before.get("runner_collection")
@@ -739,6 +874,7 @@ def format_verify_report(result: dict[str, Any]) -> str:
         f"Baseline: {result['before_source']} -> Current: {result['after_source']}",
         f"Tests: {bt['tests']} -> {at['tests']} | Assertions: {bt['assertions']} -> {at['assertions']} "
         f"(strict: {bt.get('strict_assertions', 0)} -> {at.get('strict_assertions', 0)}) | "
+        f"Snapshots: {bt.get('snapshot_files', 0)} -> {at.get('snapshot_files', 0)} | "
         f"Early returns: {bt.get('early_returns', 0)} -> {at.get('early_returns', 0)} | "
         f"Skips: {bt['skips']} -> {at['skips']} | .only: {bt['only']} -> {at['only']} | "
         f"Exclusions: {bt.get('exclusions', 0)} -> {at.get('exclusions', 0)} | "
@@ -791,6 +927,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Re-run test runner discovery/list mode and verify zero baseline collected test IDs disappeared.",
     )
     p_ver.add_argument("--collect-cmd", help="Custom test-collection command (implies `--collect`).")
+    p_ver.add_argument(
+        "--allow-snapshot-updates",
+        action="store_true",
+        default=False,
+        help="Allow intentional modifications or deletions of snapshot baselines (.snap, .ambr, __snapshots__/, inline snapshots).",
+    )
     p_ver.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
 
     args = parser.parse_args(argv)
@@ -815,7 +957,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(
                 f"Greenlight Baseline Snapshot saved to {out_path} ({inv['elapsed_ms']}ms)\n"
-                f"Test files: {t['test_files']} | Tests: {t['tests']} | Assertions: {t['assertions']} "
+                f"Test files: {t['test_files']} | Snapshots: {t.get('snapshot_files', 0)} | "
+                f"Tests: {t['tests']} | Assertions: {t['assertions']} "
                 f"(strict: {t['strict_assertions']}) | Early returns: {t['early_returns']} | "
                 f"Skips: {t['skips']} | Exclusions: {t['exclusions']} | CI masks: {t['masked_ci']}{col_info}"
             )
@@ -839,7 +982,11 @@ def main(argv: list[str] | None = None) -> int:
 
     should_collect = bool(args.collect or args.collect_cmd or before.get("runner_collection"))
     after = scan_directory(target, collect=should_collect, collect_cmd=args.collect_cmd)
-    res = compare_inventories(before, after)
+    res = compare_inventories(
+        before,
+        after,
+        allow_snapshot_updates=args.allow_snapshot_updates,
+    )
     if args.json:
         print(json.dumps(res, indent=2))
     else:
