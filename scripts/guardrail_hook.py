@@ -5,7 +5,8 @@ Reads the Claude Code hook JSON payload from stdin and inspects:
   1. Test files (Python, JS/TS, Go, Java/Kotlin, Rust):
      - Fixed sleeps (`time.sleep`, `asyncio.sleep`, `waitForTimeout`, `Thread.sleep`, ...)
      - Skips/xfails/ignores (`@pytest.mark.skip`, `@pytest.mark.xfail`, `pytest.skip`, `pytest.xfail`,
-       `@unittest.skip`, `test.skip`, `it.skip`, `describe.skip`, `test.fixme`, `xit`, `xdescribe`,
+       `@unittest.skip`, `pytestmark = pytest.mark.skip`, `marks=pytest.mark.xfail`, `self.skipTest()`,
+       `raise unittest.SkipTest`, `test.skip`, `it.skip`, `describe.skip`, `test.fixme`, `xit`, `xdescribe`,
        `t.Skip*`, `@Disabled`, `@Ignore`, `#[ignore]`)
      - Focus filters (`it.only`, `test.only`, `describe.only`, `fit`, `fdescribe`)
      - Deleted assertions OR weakened comparisons (`assert x == 42` -> `assert x`, `.toBe(42)` -> `.toBeTruthy()`)
@@ -137,6 +138,11 @@ TEST_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("pytest.skip(", re.compile(r"\bpytest\.skip\s*\(")),
     ("pytest.xfail(", re.compile(r"\bpytest\.xfail\s*\(")),
     ("@unittest.skip", re.compile(r"@(?:unittest\.)?skip(?:If|Unless)?\b")),
+    # Non-decorator marks: `pytestmark = pytest.mark.skip` skips a whole module,
+    # `pytest.param(..., marks=pytest.mark.xfail)` skips a single case.
+    ("pytest.mark.skip/xfail", re.compile(r"(?<!@)\bpytest\.mark\.(?:skip|skipif|xfail)\b")),
+    ("skipTest(", re.compile(r"\.skipTest\s*\(")),
+    ("raise SkipTest", re.compile(r"\braise\s+(?:\w+\.)*SkipTest\b")),
     # JS/TS & node:test skips, todos, fixme, fail, and focus (.only / { only: true })
     ("test.skip(", re.compile(r"\btest\.skip\s*\(")),
     ("test.todo(", re.compile(r"\btest\.todo\s*\(")),

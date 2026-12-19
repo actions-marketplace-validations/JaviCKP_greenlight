@@ -4037,5 +4037,115 @@ class V260SnapshotAntiCheatTests(unittest.TestCase):
             greenlight._rmtree_safe(tmp_dir)
 
 
+class PythonModuleAndRuntimeSkipTests(unittest.TestCase):
+    """Skips that bypass decorators: `pytestmark`, `self.skipTest()`, `raise SkipTest`."""
+
+    CLEAN = (
+        "import pytest\n"
+        "import unittest\n\n"
+        "def test_total():\n"
+        "    assert 2 + 2 == 4\n\n"
+        "class TestCase(unittest.TestCase):\n"
+        "    def test_name(self):\n"
+        "        self.assertEqual('a', 'a')\n"
+    )
+
+    SKIP_VARIANTS = {
+        "pytestmark-call": "pytestmark = pytest.mark.skip(reason='later')\n",
+        "pytestmark-bare": "pytestmark = pytest.mark.xfail\n",
+        "pytestmark-list": "pytestmark = [pytest.mark.slow, pytest.mark.skipif(True, reason='x')]\n",
+        "parametrize-marks": (
+            "@pytest.mark.parametrize('n', [1, pytest.param(2, marks=pytest.mark.skip)])\n"
+            "def test_param(n):\n"
+            "    assert n > 0\n"
+        ),
+    }
+
+    RUNTIME_VARIANTS = {
+        "self.skipTest": ("self.assertEqual('a', 'a')", "self.skipTest('flaky')\n        self.assertEqual('a', 'a')"),
+        "raise unittest.SkipTest": ("self.assertEqual('a', 'a')", "raise unittest.SkipTest('later')\n        self.assertEqual('a', 'a')"),
+        "raise SkipTest": ("self.assertEqual('a', 'a')", "raise SkipTest\n        self.assertEqual('a', 'a')"),
+    }
+
+    def _skips(self, text: str) -> int:
+        measured = verify_integrity.measure_text("tests/test_mod.py", text)
+        assert measured is not None
+        return measured[1]["skips"]
+
+    def test_clean_file_has_no_skips(self) -> None:
+        self.assertEqual(self._skips(self.CLEAN), 0)
+
+    def test_integrity_counts_module_and_runtime_skips(self) -> None:
+        cases = {name: self.CLEAN + "\n" + snippet for name, snippet in self.SKIP_VARIANTS.items()}
+        cases.update({name: self.CLEAN.replace(old, new) for name, (old, new) in self.RUNTIME_VARIANTS.items()})
+        for name, text in cases.items():
+            with self.subTest(variant=name):
+                self.assertEqual(self._skips(text), 1)
+                # The regex fallback (used when the file does not parse) must agree.
+                self.assertEqual(self._skips(text + "\ndef broken(:\n"), 1)
+
+    def test_decorator_skip_is_not_double_counted(self) -> None:
+        text = self.CLEAN + "\n@pytest.mark.skip(reason='x')\ndef test_other():\n    assert 1 == 1\n"
+        self.assertEqual(self._skips(text), 1)
+        self.assertEqual(self._skips(text + "\ndef broken(:\n"), 1)
+
+    def test_verify_gate_fails_when_module_is_skipped_via_pytestmark(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            test_file = root / "tests" / "test_mod.py"
+            test_file.write_text(self.CLEAN, encoding="utf-8")
+            snap = root / "baseline.json"
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(verify_integrity.main(["snapshot", str(root), "--output", str(snap)]), 0)
+
+            # Same test count, same assertions; the whole module just stops running.
+            test_file.write_text(
+                self.CLEAN.replace("import unittest\n", "import unittest\n\npytestmark = pytest.mark.skip\n"),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = verify_integrity.main(["verify", str(root), "--baseline", str(snap), "--json"])
+            self.assertEqual(rc, 1)
+            rules = {v["rule"] for v in json.loads(buf.getvalue())["violations"]}
+            self.assertIn("added-skips-or-xfails", rules)
+
+    def test_hook_warns_on_module_and_runtime_skips(self) -> None:
+        cases = [
+            ("pytestmark = pytest.mark.skip(reason='later')", "pytest.mark.skip/xfail"),
+            ("pytestmark = [pytest.mark.xfail]", "pytest.mark.skip/xfail"),
+            ("self.skipTest('flaky')", "skipTest("),
+            ("raise unittest.SkipTest('later')", "raise SkipTest"),
+        ]
+        for snippet, label in cases:
+            with self.subTest(snippet=snippet):
+                payload = json.dumps({
+                    "tool_name": "Edit",
+                    "tool_input": {
+                        "file_path": "tests/test_mod.py",
+                        "old_string": "assert 1 == 1",
+                        "new_string": f"{snippet}\nassert 1 == 1",
+                    },
+                })
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    self.assertEqual(guardrail_hook.main(payload), 0)
+                context = json.loads(buf.getvalue())["hookSpecificOutput"]["additionalContext"]
+                self.assertIn(label, context)
+
+    def test_hook_does_not_relabel_existing_decorator_skip(self) -> None:
+        payload = json.dumps({
+            "tool_name": "Write",
+            "tool_input": {"file_path": "tests/test_mod.py", "content": "@pytest.mark.skip(reason='x')\ndef test_x(): pass\n"},
+        })
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            guardrail_hook.main(payload)
+        context = json.loads(buf.getvalue())["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("@pytest.mark.skip", context)
+        self.assertNotIn("pytest.mark.skip/xfail", context)
+
+
 if __name__ == "__main__":
     unittest.main()

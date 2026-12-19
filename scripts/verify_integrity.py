@@ -74,8 +74,10 @@ _GO_SKIP_RE = re.compile(r"\bt\.Skip(?:f|Now)?\s*\(")
 _JAVA_SKIP_RE = re.compile(r"@(?:Disabled|Ignore)\b")
 _RUST_SKIP_RE = re.compile(r"#\s*\[\s*ignore(?:\s*=|\s*\])")
 _PY_FALLBACK_SKIP_RE = re.compile(
-    r"@pytest\.mark\.(?:skip|skipif|xfail)\b|\bpytest\.(?:skip|xfail)\s*\(|@(?:unittest\.)?skip(?:If|Unless)?\b"
+    r"\bpytest\.mark\.(?:skip|skipif|xfail)\b|\bpytest\.(?:skip|xfail)\s*\(|@(?:unittest\.)?skip(?:If|Unless)?\b"
+    r"|\.skipTest\s*\(|\braise\s+(?:\w+\.)*SkipTest\b"
 )
+_PY_SKIP_MARKS = frozenset({"skip", "skipif", "xfail"})
 _WORKFLOW_MASK_RE = re.compile(
     r"(?:\|\|\s*(?:true|:)\b|;\s*true\s*$|\bcontinue-on-error\s*:\s*true\b|\ballow_failure\s*:\s*true\b"
     r"|^\s*(?:-\s+)?if\s*:\s*['\"]?(?:\$\{\{\s*)?false(?:\s*\}\})?['\"]?\s*$|^\s*(?:-\s+)?when\s*:\s*never\b)",
@@ -167,8 +169,26 @@ def _count_python_metrics(text: str) -> dict[str, Any]:
         "assertLessEqual",
     }
 
+    # Decorator targets are counted in the def/class branches below; remember them so the
+    # `pytest.mark.<skip>` attribute branch only counts non-decorator uses such as
+    # `pytestmark = pytest.mark.skip(...)` (skips a whole module) or `pytest.param(..., marks=...)`.
+    decorator_targets: set[int] = set()
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for dec in node.decorator_list:
+                decorator_targets.add(id(dec.func if isinstance(dec, ast.Call) else dec))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and id(node) not in decorator_targets:
+            chain = audit_tests._attr_chain(node)
+            if len(chain) >= 3 and chain[-2] == "mark" and chain[-1] in _PY_SKIP_MARKS:
+                skips += 1
+        elif isinstance(node, ast.Raise) and node.exc is not None:
+            exc = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+            exc_chain = audit_tests._attr_chain(exc)
+            if exc_chain and exc_chain[-1] == "SkipTest":
+                skips += 1
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.name.startswith("test_"):
                 tests += 1
                 if _func_has_early_return(node):
@@ -205,7 +225,7 @@ def _count_python_metrics(text: str) -> dict[str, Any]:
                 strict_assertions += 1
             elif chain[-1] == "expect":
                 assertions += 1
-            elif chain in (["pytest", "skip"], ["pytest", "xfail"]):
+            elif chain in (["pytest", "skip"], ["pytest", "xfail"]) or (len(chain) >= 2 and chain[-1] == "skipTest"):
                 skips += 1
 
     return {
